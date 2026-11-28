@@ -103,6 +103,27 @@
       </div>
     </div>
 
+    <div class="obs-counter-tiles" id="obs-counter-tiles">
+      <div class="tile" id="obs-t-ic">
+        <div class="tile-head">
+          <h3>Infinity Cache</h3>
+          <span class="badge warn" id="obs-ic-badge" hidden>ESTIMATE</span>
+        </div>
+        <div class="val"><span class="value muted-value">Not measured</span><small class="unit"></small></div>
+        <div class="note">Root counter service not running.</div>
+        <div class="note obs-counter-sub" id="obs-ic-caveats" hidden></div>
+      </div>
+      <div class="tile" id="obs-t-pcie">
+        <div class="tile-head">
+          <h3>PCIe Traffic</h3>
+          <span class="badge" id="obs-pcie-badge" hidden>Shader traffic only</span>
+        </div>
+        <div class="val"><span class="value muted-value">Not measured</span><small class="unit"></small></div>
+        <div class="note">Root counter service not running.</div>
+        <div class="note obs-counter-sub" id="obs-pcie-scope" hidden></div>
+      </div>
+    </div>
+
     <section class="card" id="obs-units-card" aria-labelledby="h-obs-units">
       <header>
         <h2 id="h-obs-units">Hardware units</h2>

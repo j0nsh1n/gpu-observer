@@ -5,6 +5,7 @@
 //! navigation and new windows, enforces a single instance, and stops any
 //! active CSV recording cleanly when closed.
 
+mod counters;
 mod presence;
 mod shell;
 mod state;
@@ -156,6 +157,7 @@ mod tests {
         let forbidden_dev = concat!("/", "dev/");
         let forbidden_open = concat!("libc::", "open");
         let files = [
+            ("counters.rs", include_str!("counters.rs")),
             ("main.rs", include_str!("main.rs")),
             ("shell.rs", include_str!("shell.rs")),
             ("state.rs", include_str!("state.rs")),

@@ -12,12 +12,13 @@ use std::sync::{Arc, Mutex};
 
 use observer_core::observer::LinuxSysfsBackend;
 use observer_core::{
-    CardInfo, ChipLayout, GpuObserver, GpuProcess, LiveResponse, LoggingStatus, Millis,
-    ObserverClock, ObserverControlState, ObserverMode, SysfsBackend, SystemObserverClock,
+    BoardTelemetry, CardInfo, ChipLayout, GpuObserver, GpuProcess, LiveResponse, LoggingStatus,
+    Millis, ObserverClock, ObserverControlState, ObserverMode, SysfsBackend, SystemObserverClock,
     default_log_dir,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::counters::{CountersClient, CountersPayload, resolve_socket_path};
 use crate::shell::is_window_viewing;
 
 /// Minimum interval between `/proc/<pid>/fdinfo` program scans during 10 Hz live polling.
@@ -146,6 +147,7 @@ pub enum ObserverLiveReply {
         live: Box<LiveResponse>,
         programs: Vec<GpuProcess>,
         programs_error: Option<String>,
+        counters: Option<CountersPayload>,
     },
 }
 
@@ -175,11 +177,13 @@ struct ProgramsCache {
 /// Shared state held by the Tauri process.
 pub struct AppState {
     observer: Arc<GpuObserver>,
+    counters: Arc<CountersClient>,
     probe: Arc<dyn CardProbe>,
     proc_root: PathBuf,
     log_dir: Option<PathBuf>,
     clock: Arc<dyn ObserverClock>,
     programs_cache: Arc<Mutex<ProgramsCache>>,
+    last_telemetry: Mutex<Option<BoardTelemetry>>,
     title_recording: AtomicBool,
 }
 
@@ -205,23 +209,28 @@ fn clear_fdinfo_if_stale(
 }
 
 impl AppState {
-    /// Creates the production state with the real dormant `GpuObserver`.
+    /// Creates the production state with the real dormant `GpuObserver` and
+    /// optional non-root `gpu-counters` Unix socket client.
     pub fn new_system() -> io::Result<Self> {
         let log_dir = default_log_dir()
             .ok_or_else(|| io::Error::other("could not resolve XDG_STATE_HOME or HOME"))?;
         let observer = Arc::new(GpuObserver::spawn(log_dir.clone())?);
-        let state = Self::with_components(
+        let clock: Arc<dyn ObserverClock> = Arc::new(SystemObserverClock);
+        let counters = Arc::new(CountersClient::spawn(resolve_socket_path(), clock.clone())?);
+        let state = Self::with_components_and_counters(
             observer,
+            counters,
             Arc::new(SysfsCardProbe::system()),
             PathBuf::from("/proc"),
             Some(log_dir),
-            Arc::new(SystemObserverClock),
+            clock,
         );
         state.spawn_fdinfo_expiry()?;
         Ok(state)
     }
 
-    /// Creates state with injected backends for deterministic testing.
+    /// Creates state with injected backends and a detached counter client for deterministic testing.
+    #[cfg(test)]
     pub fn with_components(
         observer: Arc<GpuObserver>,
         probe: Arc<dyn CardProbe>,
@@ -229,13 +238,32 @@ impl AppState {
         log_dir: Option<PathBuf>,
         clock: Arc<dyn ObserverClock>,
     ) -> Self {
+        let counters = Arc::new(CountersClient::detached(clock.clone()));
+        Self::with_components_and_counters(observer, counters, probe, proc_root, log_dir, clock)
+    }
+
+    /// Creates state with injected observer and counter client backends.
+    pub fn with_components_and_counters(
+        observer: Arc<GpuObserver>,
+        counters: Arc<CountersClient>,
+        probe: Arc<dyn CardProbe>,
+        proc_root: PathBuf,
+        log_dir: Option<PathBuf>,
+        clock: Arc<dyn ObserverClock>,
+    ) -> Self {
+        let csv_counters = Arc::clone(&counters);
+        observer.set_counter_csv_provider(Arc::new(move |slot, telemetry, now_ms| {
+            csv_counters.csv_values(slot, telemetry, now_ms)
+        }));
         AppState {
             observer,
+            counters,
             probe,
             proc_root,
             log_dir,
             clock,
             programs_cache: Arc::new(Mutex::new(ProgramsCache::default())),
+            last_telemetry: Mutex::new(None),
             title_recording: AtomicBool::new(false),
         }
     }
@@ -263,11 +291,25 @@ impl AppState {
         // Scan first: get_live wakes the worker, which must not act on an old activity signal.
         let (programs, programs_error) = self.cached_programs();
         let live = self.observer.get_live(None, after, true);
+        let latest_tel = {
+            let mut cached = self
+                .last_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(frame) = live.frames.last() {
+                *cached = Some(frame.telemetry.clone());
+            }
+            cached.clone()
+        };
+        let counters = self
+            .counters
+            .snapshot(live.slot.as_deref(), latest_tel.as_ref());
         ObserverLiveReply::Live {
             paused: false,
             live: Box::new(live),
             programs,
             programs_error,
+            counters,
         }
     }
 
@@ -310,9 +352,10 @@ impl AppState {
         self.title_recording.swap(recording, Ordering::Relaxed) != recording
     }
 
-    /// Stops the background observer thread, closes any open render node, and
-    /// flushes and closes any active CSV recording with reason `"shutdown"`.
+    /// Stops the background observer and counter threads, closes any open render
+    /// node, and flushes and closes any active CSV recording with reason `"shutdown"`.
     pub fn shutdown(&self) {
+        self.counters.shutdown();
         self.observer.shutdown();
     }
 
@@ -477,6 +520,7 @@ mod tests {
                     gpu_busy_percent: Some(busy),
                     umc_busy_percent: Some(busy / 2),
                     gfxclk_mhz: Some(2850),
+                    uclk_mhz: Some(1258),
                     reported_power_w: Some(290),
                     temp_hotspot_c: Some(82),
                     temp_edge_c: Some(61),
@@ -794,6 +838,79 @@ mod tests {
         }
 
         state.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn observer_live_and_csv_expose_counters_when_present_and_empty_when_absent() {
+        use crate::counters::{IcEstimateStatus, parse_protocol_line};
+        use observer_core::CSV_COLUMNS;
+
+        let (state, _counters, clock, root) = build_test_state("counters-e2e", 40);
+        // Without any counter service, counters is None.
+        let r0 = wait_for_frames(&state, 1);
+        let last_seq = match r0 {
+            ObserverLiveReply::Live { live, counters, .. } => {
+                assert!(counters.is_none());
+                live.frames.last().unwrap().seq
+            }
+            ObserverLiveReply::Paused { .. } => panic!("expected live reply"),
+        };
+
+        // Inject alternating L2 and PCIe samples (multiplexed) into the detached client.
+        let t0 = clock.now_ms();
+        let l2 = parse_protocol_line(
+            r#"{"v":1,"t_ms":1000,"window_ms":500,"slot":"0000:03:00.0","state":"counting","l2_fabric_rd_bytes":500000000000,"l2_fabric_wr_bytes":100000000000,"pcie_shader_rd_bytes":null,"pcie_shader_wr_bytes":null,"multiplexed":true,"note":null}"#,
+        )
+        .unwrap();
+        let pcie = parse_protocol_line(
+            r#"{"v":1,"t_ms":1500,"window_ms":500,"slot":"0000:03:00.0","state":"counting","l2_fabric_rd_bytes":null,"l2_fabric_wr_bytes":null,"pcie_shader_rd_bytes":7500000000,"pcie_shader_wr_bytes":2500000000,"multiplexed":true,"note":null}"#,
+        )
+        .unwrap();
+        state.counters.inject_sample(l2, t0);
+        state.counters.inject_sample(pcie, t0 + 500);
+        clock.advance(600);
+
+        // Even an incremental poll (`after: Some(last_seq)`) keeps the cached telemetry for IC estimate.
+        let r1 = state.observer_live(Some(last_seq), true, false);
+        match r1 {
+            ObserverLiveReply::Live { counters, .. } => {
+                let c = counters.expect("counters present");
+                assert!((c.l2_fabric_rd_gbps.unwrap() - 1000.0).abs() < 1e-6);
+                assert!((c.l2_fabric_wr_gbps.unwrap() - 200.0).abs() < 1e-6);
+                assert!((c.pcie_shader_rd_gbps.unwrap() - 15.0).abs() < 1e-6);
+                assert!((c.pcie_shader_wr_gbps.unwrap() - 5.0).abs() < 1e-6);
+                let ic = c.ic_estimate.expect("IC estimate present");
+                assert_eq!(ic.status, IcEstimateStatus::Estimate);
+                assert!(ic.hit_est_pct.unwrap() > 80.0);
+                assert!(ic.lower_bound_pct.unwrap() > 40.0);
+            }
+            ObserverLiveReply::Paused { .. } => panic!("expected live reply"),
+        }
+
+        // Start CSV recording and verify trailing counter columns are written.
+        let status = state.observer_log(LogAction::Start).unwrap();
+        let path = PathBuf::from(status.path.expect("recording path"));
+        for _ in 0..80 {
+            if state.observer.logging_status().rows >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        state.shutdown();
+
+        let csv_text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert!(lines.len() >= 2);
+        let cols: Vec<&str> = lines[1].split(',').collect();
+        assert_eq!(cols.len(), CSV_COLUMNS.len());
+        assert!(!cols[CSV_COLUMNS.len() - 4].is_empty(), "ic_hit_est_pct");
+        assert!(
+            !cols[CSV_COLUMNS.len() - 3].is_empty(),
+            "ic_hit_lower_bound_pct"
+        );
+        assert_eq!(cols[CSV_COLUMNS.len() - 2], "15.00");
+        assert_eq!(cols[CSV_COLUMNS.len() - 1], "5.00");
         let _ = fs::remove_dir_all(&root);
     }
 }
