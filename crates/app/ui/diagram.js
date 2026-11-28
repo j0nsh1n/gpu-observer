@@ -35,8 +35,9 @@
     const rbPipesTotal = hasDriver && chipLayout.num_rb_pipes > 0
       ? chipLayout.num_rb_pipes
       : shaderEngines * 4;
+    // The driver reports gl2c_cache_size in KiB (8192 on the RX 9070 XT) but mall_size in bytes.
     const l2CacheBytes = hasDriver && chipLayout.gl2c_cache_size > 0
-      ? chipLayout.gl2c_cache_size
+      ? chipLayout.gl2c_cache_size * 1024
       : 8 * 1024 * 1024;
     const mallSizeBytes = hasDriver && chipLayout.mall_size > 0
       ? chipLayout.mall_size

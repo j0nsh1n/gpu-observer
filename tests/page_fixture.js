@@ -292,7 +292,7 @@ const layout4x2 = {
   num_shader_arrays_per_engine: 2,
   cu_active_number: 64,
   num_rb_pipes: 16,
-  gl2c_cache_size: 8 * 1024 * 1024,
+  gl2c_cache_size: 8192, // KiB, as the driver reports it
   mall_size: 64 * 1024 * 1024,
 };
 
@@ -474,6 +474,7 @@ function makeIdleFrame(seq, t) {
   const pcieEl = queryAll(byId("chip"), '[data-k="pcie"]')[0];
   check("Infinity Cache rendered as unmeasured hatch", !!mallEl && mallEl.classList.contains("nm"));
   check("PCIe rendered as unmeasured hatch", !!pcieEl && pcieEl.classList.contains("nm"));
+  check("L2 size from the driver (KiB) shows as 8 MB", app.diagram.unitInfo("ea", null).name.includes("(8 MB)"));
   check("Infinity Cache info says Not measured", app.diagram.unitInfo("mall", null).scope === "Not measured");
   check("PCIe info says Not measured", app.diagram.unitInfo("pcie", null).scope === "Not measured");
   check("dark theme note mentions brightness", app.diagram.getNoteLast().includes("Brightness is busy share, not heat."));
