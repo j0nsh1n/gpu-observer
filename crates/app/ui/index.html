@@ -2,9 +2,197 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
 <title>GPU Observer</title>
+<link rel="stylesheet" href="styles.css">
+<script defer src="diagram.js"></script>
+<script defer src="observer.js"></script>
+<script defer src="app.js"></script>
 </head>
 <body>
-<main>GPU Observer</main>
+<header class="app-header">
+  <div class="header-left">
+    <div class="title-group">
+      <h1 id="app-title">GPU Observer</h1>
+      <span class="card-meta" id="app-card-meta">Detecting card…</span>
+    </div>
+    <span class="pill" id="obs-status-pill"><i class="dot" aria-hidden="true"></i><span id="obs-status-text">Waiting…</span></span>
+    <span class="motion-tag" id="motion-tag" hidden>Reduced motion</span>
+  </div>
+  <div class="header-controls">
+    <div class="seg" id="obs-mode-seg" role="group" aria-label="Register polling mode">
+      <button type="button" data-obs-mode="auto" aria-pressed="true">Auto</button>
+      <button type="button" data-obs-mode="force_on" aria-pressed="false">Always on</button>
+      <button type="button" data-obs-mode="off" aria-pressed="false">Off</button>
+    </div>
+    <div class="rec-group">
+      <button type="button" class="btn obs-rec-btn" id="obs-log-btn" aria-pressed="false">
+        <i class="obs-rec-dot" aria-hidden="true"></i>
+        <span id="obs-log-btn-label">Record CSV</span>
+      </button>
+      <span class="obs-log-meta" id="obs-log-meta"></span>
+    </div>
+    <span class="ctrl-sep" aria-hidden="true"></span>
+    <div class="seg" id="view-seg" role="group" aria-label="Visible panels">
+      <button type="button" data-view="diagram" aria-pressed="false">Diagram</button>
+      <button type="button" data-view="details" aria-pressed="false">Details</button>
+      <button type="button" data-view="both" aria-pressed="true">Both</button>
+    </div>
+    <button type="button" class="btn compact-btn" id="glow-btn" aria-pressed="true">Glow: On</button>
+    <button type="button" class="btn compact-btn" id="theme-btn" aria-label="Switch colour theme">Theme: System</button>
+  </div>
+</header>
+
+<main class="app-main">
+  <div class="banner note" id="obs-banner" role="status" hidden></div>
+
+  <section class="diagram-section" id="section-diagram" aria-label="Live GPU chip diagram">
+    <div class="diagram-card">
+      <div class="diagram-unsupported" id="diagram-unsupported" hidden></div>
+      <svg id="chip" viewBox="0 0 1600 900" role="group" aria-label="Live diagram of the GPU. Each block's shade shows how busy that part of the card is. Hover or Tab to any block for its name, value, and how it is measured.">
+        <defs id="svgDefs">
+          <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+            <rect width="6" height="6" class="hatch-bg"/>
+            <line x1="0" y1="0" x2="0" y2="6" class="hatch-ln"/>
+          </pattern>
+          <pattern id="grid" width="8" height="8" patternUnits="userSpaceOnUse">
+            <path d="M8 0H0V8" class="grid-ln"/>
+          </pattern>
+          <pattern id="cuTex" width="3" height="3" patternUnits="userSpaceOnUse">
+            <rect width="3" height="1" class="cu-tex"/>
+          </pattern>
+          <linearGradient id="rampG"></linearGradient>
+        </defs>
+      </svg>
+    </div>
+  </section>
+
+  <div class="details-section" id="section-details">
+    <div class="obs-tiles" id="obs-tiles">
+      <div class="tile" id="obs-t-core">
+        <h3>Core / SoC</h3>
+        <div class="val"><span class="value">—</span><small class="unit"></small></div>
+        <div class="note">Waiting…</div>
+      </div>
+      <div class="tile" id="obs-t-mem">
+        <h3>Memory / UMC</h3>
+        <div class="val"><span class="value">—</span><small class="unit"></small></div>
+        <div class="note">Waiting…</div>
+      </div>
+      <div class="tile" id="obs-t-power">
+        <h3>Reported power</h3>
+        <div class="val"><span class="value">—</span><small class="unit"></small></div>
+        <div class="note">As the card reports it</div>
+      </div>
+      <div class="tile" id="obs-t-temp">
+        <h3>Temperatures</h3>
+        <div class="val"><span class="value">—</span><small class="unit"></small></div>
+        <div class="note">Waiting…</div>
+      </div>
+      <div class="tile" id="obs-t-volt">
+        <h3>Voltages &amp; Fan</h3>
+        <div class="val"><span class="value">—</span><small class="unit"></small></div>
+        <div class="note">Waiting…</div>
+      </div>
+      <div class="tile" id="obs-t-vram">
+        <h3>VRAM &amp; Link</h3>
+        <div class="val"><span class="value">—</span><small class="unit"></small></div>
+        <div class="gv-chiprow"><span class="badge warn" id="obs-throttle-badge" hidden></span></div>
+        <div class="note">Waiting…</div>
+      </div>
+    </div>
+
+    <section class="card" id="obs-units-card" aria-labelledby="h-obs-units">
+      <header>
+        <h2 id="h-obs-units">Hardware units</h2>
+        <span class="meta" id="obs-units-meta">100 ms · 50 samples</span>
+      </header>
+      <div class="obs-unit-cols" id="obs-unit-cols"></div>
+      <p class="gv-note" id="obs-matrix-note">RX 9070 XT (gfx1201) has no hardware WMMA/matrix counter; WMMA work counts inside general shader activity. An opt-in Vulkan layer is planned later.</p>
+    </section>
+
+    <section class="card" id="obs-sparks-card" aria-labelledby="h-obs-sparks">
+      <header>
+        <h2 id="h-obs-sparks">Live 60-second trends</h2>
+        <span class="meta" id="obs-sparks-meta">Rolling 60 s window at 100 ms</span>
+      </header>
+      <div class="obs-sparks">
+        <div class="obs-spark-block">
+          <div class="obs-spark-head">
+            <h3>GUI vs Async Compute</h3>
+            <span class="obs-legend"><span><i class="obs-swatch"></i>GUI</span><span><i class="obs-swatch b"></i>CPC</span></span>
+          </div>
+          <svg class="obs-spark-svg" id="obs-spark-gui" viewBox="0 0 300 68" preserveAspectRatio="none" role="img" aria-label="GUI and Async Compute 60 second trend">
+            <line class="grid" x1="0" x2="300" y1="6" y2="6"/>
+            <line class="grid" x1="0" x2="300" y1="34" y2="34"/>
+            <line class="grid" x1="0" x2="300" y1="62" y2="62"/>
+            <path class="obs-line-a"></path>
+            <path class="obs-line-b"></path>
+          </svg>
+          <div class="chart-foot"><span id="obs-spark-gui-foot">0–100%</span><span id="obs-spark-gui-peak">Waiting…</span></div>
+        </div>
+        <div class="obs-spark-block">
+          <div class="obs-spark-head">
+            <h3>Memory Fabric</h3>
+            <span class="obs-legend"><span><i class="obs-swatch"></i>EA</span><span><i class="obs-swatch b"></i>UMC</span></span>
+          </div>
+          <svg class="obs-spark-svg" id="obs-spark-mem" viewBox="0 0 300 68" preserveAspectRatio="none" role="img" aria-label="Memory fabric EA and UMC 60 second trend">
+            <line class="grid" x1="0" x2="300" y1="6" y2="6"/>
+            <line class="grid" x1="0" x2="300" y1="34" y2="34"/>
+            <line class="grid" x1="0" x2="300" y1="62" y2="62"/>
+            <path class="obs-line-a"></path>
+            <path class="obs-line-b"></path>
+          </svg>
+          <div class="chart-foot"><span id="obs-spark-mem-foot">0–100%</span><span id="obs-spark-mem-peak">Waiting…</span></div>
+        </div>
+        <div class="obs-spark-block">
+          <div class="obs-spark-head">
+            <h3>Core Clock &amp; Reported Power</h3>
+            <span class="obs-legend"><span><i class="obs-swatch"></i>MHz</span><span><i class="obs-swatch w"></i>W</span></span>
+          </div>
+          <svg class="obs-spark-svg is-warm" id="obs-spark-clk" viewBox="0 0 300 68" preserveAspectRatio="none" role="img" aria-label="Core clock and reported power 60 second trend">
+            <line class="grid" x1="0" x2="300" y1="6" y2="6"/>
+            <line class="grid" x1="0" x2="300" y1="34" y2="34"/>
+            <line class="grid" x1="0" x2="300" y1="62" y2="62"/>
+            <path class="obs-line-a"></path>
+            <path class="obs-line-b"></path>
+          </svg>
+          <div class="chart-foot"><span id="obs-spark-clk-foot">Core clock / Reported power</span><span id="obs-spark-clk-peak">Waiting…</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="obs-se-card" aria-labelledby="h-obs-se">
+      <header>
+        <h2 id="h-obs-se">Shader Engines SE0 – SE3</h2>
+        <span class="meta" id="obs-se-meta">Per-SE pipeline load balance</span>
+      </header>
+      <div class="obs-se-grid" id="obs-se-grid"></div>
+    </section>
+
+    <section class="card" id="obs-programs-card" aria-labelledby="h-obs-programs">
+      <header>
+        <h2 id="h-obs-programs">Using the card now</h2>
+        <span class="meta" id="obs-prog-meta"></span>
+      </header>
+      <div class="gv-prow gv-head" aria-hidden="true">
+        <span>Program</span>
+        <span class="gv-cell">PID</span>
+        <span class="gv-cell">Graphics</span>
+        <span class="gv-cell">Compute</span>
+        <span class="gv-cell">Video memory</span>
+      </div>
+      <ul class="gv-plist" id="obs-prog-list"></ul>
+      <div class="empty" id="obs-prog-empty">No programs you can read are using this card.</div>
+      <div class="prog-foot">
+        <span class="gv-note-inline">Programs of other users are not listed.</span>
+        <button type="button" class="link-btn" id="obs-prog-toggle" aria-expanded="false" aria-controls="obs-prog-list" hidden>Show all</button>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div id="tip" role="tooltip" hidden></div>
 </body>
 </html>
