@@ -272,6 +272,10 @@ impl CounterTracker {
         self.connected = false;
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected && self.state != Some(CounterServiceState::Stopped)
+    }
+
     fn clear_samples(&mut self) {
         self.slot = None;
         self.state = None;
@@ -455,6 +459,7 @@ pub struct CountersClient {
     tracker: Arc<Mutex<CounterTracker>>,
     clock: Arc<dyn ObserverClock>,
     shutdown: Arc<AtomicBool>,
+    reconnect_now: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -464,18 +469,27 @@ impl CountersClient {
     pub fn spawn(socket_path: PathBuf, clock: Arc<dyn ObserverClock>) -> io::Result<Self> {
         let tracker = Arc::new(Mutex::new(CounterTracker::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let reconnect_now = Arc::new(AtomicBool::new(false));
         let worker_tracker = Arc::clone(&tracker);
         let worker_clock = Arc::clone(&clock);
         let worker_shutdown = Arc::clone(&shutdown);
+        let worker_reconnect = Arc::clone(&reconnect_now);
         let handle = thread::Builder::new()
             .name("gpu-counters-client".to_string())
             .spawn(move || {
-                socket_reader_loop(socket_path, worker_tracker, worker_clock, worker_shutdown)
+                socket_reader_loop(
+                    socket_path,
+                    worker_tracker,
+                    worker_clock,
+                    worker_shutdown,
+                    worker_reconnect,
+                )
             })?;
         Ok(CountersClient {
             tracker,
             clock,
             shutdown,
+            reconnect_now,
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -487,8 +501,22 @@ impl CountersClient {
             tracker: Arc::new(Mutex::new(CounterTracker::new())),
             clock,
             shutdown: Arc::new(AtomicBool::new(false)),
+            reconnect_now: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         }
+    }
+
+    /// Returns `true` when connected to a live (non-stopped) counter service stream.
+    pub fn is_connected(&self) -> bool {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_connected()
+    }
+
+    /// Wakes the background reconnect loop early so a newly started service connects promptly.
+    pub fn wake_reconnect(&self) {
+        self.reconnect_now.store(true, Ordering::SeqCst);
     }
 
     /// Injects a parsed sample directly in unit tests.
@@ -540,10 +568,10 @@ impl Drop for CountersClient {
     }
 }
 
-fn sleep_until_reconnect(shutdown: &AtomicBool) {
+fn sleep_until_reconnect(shutdown: &AtomicBool, reconnect_now: &AtomicBool) {
     let steps = RECONNECT_INTERVAL_MS / RECONNECT_STEP_MS;
     for _ in 0..steps {
-        if shutdown.load(Ordering::SeqCst) {
+        if shutdown.load(Ordering::SeqCst) || reconnect_now.swap(false, Ordering::SeqCst) {
             return;
         }
         thread::sleep(Duration::from_millis(RECONNECT_STEP_MS));
@@ -555,6 +583,7 @@ fn socket_reader_loop(
     tracker: Arc<Mutex<CounterTracker>>,
     clock: Arc<dyn ObserverClock>,
     shutdown: Arc<AtomicBool>,
+    reconnect_now: Arc<AtomicBool>,
 ) {
     let mut line_buf = Vec::with_capacity(512);
     while !shutdown.load(Ordering::SeqCst) {
@@ -599,14 +628,14 @@ fn socket_reader_loop(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .on_disconnect();
-                sleep_until_reconnect(&shutdown);
+                sleep_until_reconnect(&shutdown, &reconnect_now);
             }
             Err(_) => {
                 tracker
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .on_disconnect();
-                sleep_until_reconnect(&shutdown);
+                sleep_until_reconnect(&shutdown, &reconnect_now);
             }
         }
     }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-counters-enable"
+description = "Enables the counters_enable command without any pre-configured scope."
+commands.allow = ["counters_enable"]
+
+[[permission]]
+identifier = "deny-counters-enable"
+description = "Denies the counters_enable command without any pre-configured scope."
+commands.deny = ["counters_enable"]

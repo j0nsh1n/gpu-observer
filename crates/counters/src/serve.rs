@@ -346,7 +346,8 @@ pub fn run_serve_production(
     check_euid_is_root(current_euid())?;
     check_lockdown_file(Path::new(DEFAULT_LOCKDOWN_PATH))?;
     let sudo_gid = std::env::var("SUDO_GID").ok();
-    let gid = resolve_group_gid(group.as_deref(), sudo_gid.as_deref())?;
+    let pkexec_uid = std::env::var("PKEXEC_UID").ok();
+    let gid = resolve_group_gid(group.as_deref(), sudo_gid.as_deref(), pkexec_uid.as_deref())?;
     scan_proc_for_conflicts(Path::new(DEFAULT_PROC_ROOT), Some(std::process::id()))?;
 
     install_signal_handlers()?;

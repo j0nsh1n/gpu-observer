@@ -1,11 +1,12 @@
 {
   "identifier": "observer",
-  "description": "Grants the main window access to only the four GPU Observer commands.",
+  "description": "Grants the main window access to only the five GPU Observer commands.",
   "windows": ["main"],
   "permissions": [
     "allow-observer-live",
     "allow-observer-mode",
     "allow-observer-log",
-    "allow-app-info"
+    "allow-app-info",
+    "allow-counters-enable"
   ]
 }

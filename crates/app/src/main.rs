@@ -1,11 +1,12 @@
 //! Standalone Tauri 2 desktop window for GPU Observer.
 //!
 //! Reads the card in-process via `observer_core::GpuObserver` (no server, no
-//! open port, no root). Exposes only four IPC commands, blocks external
+//! open port, no root). Exposes only five IPC commands, blocks external
 //! navigation and new windows, enforces a single instance, and stops any
 //! active CSV recording cleanly when closed.
 
 mod counters;
+mod counters_enable;
 mod presence;
 mod shell;
 mod state;
@@ -14,6 +15,7 @@ use observer_core::{LoggingStatus, ObserverControlState, ObserverMode};
 use tauri::webview::NewWindowResponse;
 use tauri::{Manager, RunEvent, WindowEvent};
 
+use crate::counters_enable::CountersEnableStatus;
 use crate::state::{AppInfo, AppState, LogAction, ObserverLiveReply};
 
 #[tauri::command]
@@ -55,6 +57,11 @@ fn app_info(state: tauri::State<'_, AppState>) -> AppInfo {
     state.app_info()
 }
 
+#[tauri::command]
+fn counters_enable(state: tauri::State<'_, AppState>) -> CountersEnableStatus {
+    state.counters_enable()
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("gpu-observer: {error}");
@@ -85,7 +92,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             observer_live,
             observer_mode,
             observer_log,
-            app_info
+            app_info,
+            counters_enable
         ])
         .setup(|app| {
             let window = tauri::WebviewWindowBuilder::new(
@@ -127,7 +135,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn capability_lists_exactly_the_four_commands() {
+    fn capability_lists_exactly_the_five_commands() {
         let raw = include_str!("../capabilities/observer.json");
         let parsed: serde_json::Value = serde_json::from_str(raw).expect("valid capability json");
         assert_eq!(parsed["identifier"], "observer");
@@ -139,13 +147,14 @@ mod tests {
             .iter()
             .map(|v| v.as_str().expect("permission string"))
             .collect();
-        assert_eq!(perms.len(), 4, "expected exactly 4 command permissions");
+        assert_eq!(perms.len(), 5, "expected exactly 5 command permissions");
         let actual: BTreeSet<&str> = perms.into_iter().collect();
         let expected: BTreeSet<&str> = [
             "allow-observer-live",
             "allow-observer-mode",
             "allow-observer-log",
             "allow-app-info",
+            "allow-counters-enable",
         ]
         .into_iter()
         .collect();
@@ -158,6 +167,7 @@ mod tests {
         let forbidden_open = concat!("libc::", "open");
         let files = [
             ("counters.rs", include_str!("counters.rs")),
+            ("counters_enable.rs", include_str!("counters_enable.rs")),
             ("main.rs", include_str!("main.rs")),
             ("shell.rs", include_str!("shell.rs")),
             ("state.rs", include_str!("state.rs")),
