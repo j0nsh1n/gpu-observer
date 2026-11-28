@@ -33,6 +33,18 @@ const fn seg1_byte_off(rel_dw: u32) -> u32 {
     (GC_SEG1_BASE_DW + rel_dw) * 4
 }
 
+// Named BAR5 byte offsets used by the `serve` counter loop (all in ALLOWLIST).
+pub const REG_CP_PERFMON_CNTL_1: u32 = seg1_byte_off(0x3808); // 0x36020
+pub const REG_RLC_PERFMON_CNTL: u32 = seg1_byte_off(0x3cc0); // 0x37300
+pub const REG_RLC_CGTT_MGCG_OVERRIDE: u32 = seg1_byte_off(0x4c48); // 0x3b120
+pub const REG_EA_SE_PERFCOUNTER0_SELECT: u32 = seg1_byte_off(0x3a20); // 0x36880
+pub const REG_EA_SE_PERFCOUNTER0_SELECT1: u32 = seg1_byte_off(0x3a21); // 0x36884
+pub const REG_EA_SE_PERFCOUNTER1_SELECT: u32 = seg1_byte_off(0x3a22); // 0x36888
+pub const REG_EA_SE_PERFCOUNTER0_LO: u32 = seg1_byte_off(0x3270); // 0x349c0
+pub const REG_EA_SE_PERFCOUNTER0_HI: u32 = seg1_byte_off(0x3271); // 0x349c4
+pub const REG_EA_SE_PERFCOUNTER1_LO: u32 = seg1_byte_off(0x3272); // 0x349c8
+pub const REG_EA_SE_PERFCOUNTER1_HI: u32 = seg1_byte_off(0x3273); // 0x349cc
+
 /// Closed 34-register allowlist covering GRBM index, CP/RLC perfmon control,
 /// RLC perfmon clock-gating override, and `GC_EA_CPWD`, `GC_EA_SE`, and `GL2C`
 /// select + counter LO/HI registers on `GC 12.0.1`.

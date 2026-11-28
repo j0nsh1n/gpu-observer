@@ -4,14 +4,17 @@ use counters::allowlist::{lookup_read, lookup_write};
 use counters::cli::{Command, GfxOffAction, fmt_axis, parse_args};
 use counters::debugfs::{Regs2Device, read_gfxoff_state, set_gfxoff_enabled};
 use counters::ioctl::{GRBM_BROADCAST, Regs2IocDataV2};
+use counters::serve::run_serve_production;
+use counters::watch::run_watch;
 
-fn run() -> Result<(), String> {
+fn run() -> Result<u8, String> {
     let args = parse_args(std::env::args().skip(1))?;
 
     match args.command {
         Command::Read { byte_offset, grbm } => {
+            let slot = args.slot.as_deref().ok_or("missing --slot")?;
             let spec = lookup_read(byte_offset)?;
-            let dev = Regs2Device::open_for_slot(&args.slot, false)?;
+            let dev = Regs2Device::open_for_slot(slot, false)?;
             let state = grbm.to_iocdata();
             let val = dev.read_u32(byte_offset, &state)?;
             println!(
@@ -30,6 +33,7 @@ fn run() -> Result<(), String> {
             inst_count,
             pair_u64,
         } => {
+            let slot = args.slot.as_deref().ok_or("missing --slot")?;
             let spec = lookup_read(byte_offset)?;
             let hi_offset = if pair_u64 {
                 Some(spec.paired_hi.ok_or_else(|| {
@@ -42,7 +46,7 @@ fn run() -> Result<(), String> {
                 None
             };
 
-            let dev = Regs2Device::open_for_slot(&args.slot, false)?;
+            let dev = Regs2Device::open_for_slot(slot, false)?;
 
             let se_values: Vec<u32> = if se_count == 0 {
                 vec![GRBM_BROADCAST]
@@ -119,8 +123,9 @@ fn run() -> Result<(), String> {
             if !i_know {
                 return Err("refusing register write without --i-know".to_string());
             }
+            let slot = args.slot.as_deref().ok_or("missing --slot")?;
             let spec = lookup_write(byte_offset)?;
-            let dev = Regs2Device::open_for_slot(&args.slot, true)?;
+            let dev = Regs2Device::open_for_slot(slot, true)?;
             let state = grbm.to_iocdata();
             let (old, readback) = dev.write_u32(byte_offset, value, &state)?;
             println!(
@@ -133,34 +138,52 @@ fn run() -> Result<(), String> {
                 readback
             );
         }
-        Command::GfxOff { action } => match action {
-            GfxOffAction::Status => {
-                let (path, state) = read_gfxoff_state(&args.slot)?;
-                println!("GFXOFF {} state={state}", path.display());
+        Command::GfxOff { action } => {
+            let slot = args.slot.as_deref().ok_or("missing --slot")?;
+            match action {
+                GfxOffAction::Status => {
+                    let (path, state) = read_gfxoff_state(slot)?;
+                    println!("GFXOFF {} state={state}", path.display());
+                }
+                GfxOffAction::Hold => {
+                    let (path, before, after) = set_gfxoff_enabled(slot, false)?;
+                    println!(
+                        "GFXOFF {} action=hold before={before} after={after}",
+                        path.display()
+                    );
+                }
+                GfxOffAction::Release => {
+                    let (path, before, after) = set_gfxoff_enabled(slot, true)?;
+                    println!(
+                        "GFXOFF {} action=release before={before} after={after}",
+                        path.display()
+                    );
+                }
             }
-            GfxOffAction::Hold => {
-                let (path, before, after) = set_gfxoff_enabled(&args.slot, false)?;
-                println!(
-                    "GFXOFF {} action=hold before={before} after={after}",
-                    path.display()
-                );
-            }
-            GfxOffAction::Release => {
-                let (path, before, after) = set_gfxoff_enabled(&args.slot, true)?;
-                println!(
-                    "GFXOFF {} action=release before={before} after={after}",
-                    path.display()
-                );
-            }
-        },
+        }
+        Command::Serve {
+            window_ms,
+            ttl_min,
+            group,
+        } => {
+            let slot = args.slot.ok_or("missing --slot")?;
+            return run_serve_production(slot, window_ms, ttl_min, group);
+        }
+        Command::Watch {
+            socket_path,
+            count,
+            raw,
+        } => {
+            run_watch(&socket_path, count, raw)?;
+        }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(msg) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE

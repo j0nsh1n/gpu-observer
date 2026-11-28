@@ -171,6 +171,36 @@ impl Regs2Device {
     }
 }
 
+/// Persistent handle to `/sys/kernel/debug/dri/<dev>/amdgpu_gfxoff`.
+pub struct GfxOffDevice {
+    file: File,
+    path: PathBuf,
+}
+
+impl GfxOffDevice {
+    pub fn open_for_slot(slot: &str) -> Result<Self, String> {
+        let dir = find_dri_debugfs_dir(Path::new(DEFAULT_DEBUGFS_DRI_ROOT), slot, "amdgpu_gfxoff")?;
+        let path = dir.join("amdgpu_gfxoff");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+        Ok(Self { file, path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        let val: u32 = u32::from(enabled);
+        self.file
+            .write_all_at(&val.to_ne_bytes(), 0)
+            .map_err(|e| format!("failed to write {} = {val}: {e}", self.path.display()))
+    }
+}
+
 /// Reads the 32-bit `amdgpu_gfxoff` state (`1` = GFXOFF enabled, `0` = disabled/held).
 pub fn read_gfxoff_state(slot: &str) -> Result<(PathBuf, u32), String> {
     let dir = find_dri_debugfs_dir(Path::new(DEFAULT_DEBUGFS_DRI_ROOT), slot, "amdgpu_gfxoff")?;

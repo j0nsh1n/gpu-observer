@@ -1,6 +1,15 @@
 //! Command-line argument parsing for `gpu-counters`.
 
+use std::path::PathBuf;
+
 use crate::ioctl::{GRBM_BROADCAST, Regs2IocDataV2};
+use crate::protocol::DEFAULT_SOCKET_PATH;
+
+pub const DEFAULT_WINDOW_MS: u32 = 100;
+pub const MIN_WINDOW_MS: u32 = 10;
+pub const MAX_WINDOW_MS: u32 = 10_000;
+pub const DEFAULT_TTL_MIN: u32 = 15;
+pub const MAX_TTL_MIN: u32 = 15;
 
 /// Bank selection for a single register read or write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,12 +80,22 @@ pub enum Command {
     GfxOff {
         action: GfxOffAction,
     },
+    Serve {
+        window_ms: u32,
+        ttl_min: u32,
+        group: Option<String>,
+    },
+    Watch {
+        socket_path: PathBuf,
+        count: Option<u64>,
+        raw: bool,
+    },
 }
 
 /// Full parsed CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliArgs {
-    pub slot: String,
+    pub slot: Option<String>,
     pub command: Command,
 }
 
@@ -129,6 +148,8 @@ fn parse_grbm_triplet(raw: &str) -> Result<(u32, u32, u32), String> {
 
 pub const USAGE: &str = "\
 Usage:
+  gpu-counters serve --slot <DDDD:BB:DD.F> [--window-ms 100] [--ttl-min 15] [--group NAME]
+  gpu-counters watch [--socket /run/gpu-counters/gpu-counters.sock] [--count N] [--raw]
   gpu-counters --slot <DDDD:BB:DD.F> read <byteoff> [--se N] [--sh N] [--inst N] [--grbm [SE:SH:INST]]
   gpu-counters --slot <DDDD:BB:DD.F> read-all-instances <byteoff> --se-count N --inst-count N [--sh-count N] [--u64]
   gpu-counters --slot <DDDD:BB:DD.F> write <byteoff> <value> --i-know [--grbm [SE:SH:INST]] [--se N] [--sh N] [--inst N]
@@ -176,25 +197,30 @@ where
         }
     }
 
-    let slot = slot
-        .ok_or_else(|| "missing required --slot <DDDD:BB:DD.F> (e.g. 0000:03:00.0)".to_string())?;
-    if !is_valid_pci_slot(&slot) {
-        return Err(format!(
-            "invalid PCI slot '{slot}' (expected DDDD:BB:DD.F, e.g. 0000:03:00.0)"
-        ));
-    }
-
     let sub = rest
         .first()
         .ok_or_else(|| format!("missing subcommand\n\n{USAGE}"))?
         .as_str();
     let sub_args = &rest[1..];
 
+    let needs_slot = sub != "watch";
+    if let Some(ref s) = slot {
+        if !is_valid_pci_slot(s) {
+            return Err(format!(
+                "invalid PCI slot '{s}' (expected DDDD:BB:DD.F, e.g. 0000:03:00.0)"
+            ));
+        }
+    } else if needs_slot {
+        return Err("missing required --slot <DDDD:BB:DD.F> (e.g. 0000:03:00.0)".to_string());
+    }
+
     let command = match sub {
         "read" => parse_read(sub_args)?,
         "read-all-instances" => parse_read_all(sub_args)?,
         "write" => parse_write(sub_args)?,
         "gfxoff" => parse_gfxoff(sub_args)?,
+        "serve" => parse_serve(sub_args)?,
+        "watch" => parse_watch(sub_args)?,
         other => return Err(format!("unknown subcommand '{other}'\n\n{USAGE}")),
     };
 
@@ -376,6 +402,107 @@ fn parse_gfxoff(args: &[String]) -> Result<Command, String> {
     Ok(Command::GfxOff { action })
 }
 
+fn parse_serve(args: &[String]) -> Result<Command, String> {
+    let mut window_ms = DEFAULT_WINDOW_MS;
+    let mut ttl_min = DEFAULT_TTL_MIN;
+    let mut group: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--window-ms" {
+            let v = args.get(i + 1).ok_or("--window-ms requires a value")?;
+            window_ms = parse_u32(v)?;
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--window-ms=") {
+            window_ms = parse_u32(v)?;
+            i += 1;
+        } else if arg == "--ttl-min" {
+            let v = args.get(i + 1).ok_or("--ttl-min requires a value")?;
+            ttl_min = parse_u32(v)?;
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--ttl-min=") {
+            ttl_min = parse_u32(v)?;
+            i += 1;
+        } else if arg == "--group" {
+            let v = args.get(i + 1).ok_or("--group requires a group name")?;
+            group = Some(v.clone());
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--group=") {
+            group = Some(v.to_string());
+            i += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}' for serve"));
+        }
+    }
+
+    if !(MIN_WINDOW_MS..=MAX_WINDOW_MS).contains(&window_ms) {
+        return Err(format!(
+            "--window-ms must be between {MIN_WINDOW_MS} and {MAX_WINDOW_MS} (got {window_ms})"
+        ));
+    }
+    if !(1..=MAX_TTL_MIN).contains(&ttl_min) {
+        return Err(format!(
+            "--ttl-min must be between 1 and {MAX_TTL_MIN} (got {ttl_min})"
+        ));
+    }
+
+    Ok(Command::Serve {
+        window_ms,
+        ttl_min,
+        group,
+    })
+}
+
+fn parse_watch(args: &[String]) -> Result<Command, String> {
+    let mut socket_path = PathBuf::from(DEFAULT_SOCKET_PATH);
+    let mut count: Option<u64> = None;
+    let mut raw = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--socket" {
+            let v = args.get(i + 1).ok_or("--socket requires a path")?;
+            socket_path = PathBuf::from(v);
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--socket=") {
+            socket_path = PathBuf::from(v);
+            i += 1;
+        } else if arg == "--count" {
+            let v = args.get(i + 1).ok_or("--count requires a number")?;
+            let n = v
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --count value '{v}'"))?;
+            if n == 0 {
+                return Err("--count must be at least 1".to_string());
+            }
+            count = Some(n);
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--count=") {
+            let n = v
+                .parse::<u64>()
+                .map_err(|_| format!("invalid --count value '{v}'"))?;
+            if n == 0 {
+                return Err("--count must be at least 1".to_string());
+            }
+            count = Some(n);
+            i += 1;
+        } else if arg == "--raw" {
+            raw = true;
+            i += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}' for watch"));
+        }
+    }
+
+    Ok(Command::Watch {
+        socket_path,
+        count,
+        raw,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,7 +510,7 @@ mod tests {
     #[test]
     fn parses_read_global_and_banked() {
         let a = parse_args(["--slot", "0000:03:00.0", "read", "0x36020"]).unwrap();
-        assert_eq!(a.slot, "0000:03:00.0");
+        assert_eq!(a.slot.as_deref(), Some("0000:03:00.0"));
         assert_eq!(
             a.command,
             Command::Read {
@@ -529,5 +656,71 @@ mod tests {
 
         assert!(parse_args(["--slot", "../03:00.0", "gfxoff", "hold"]).is_err());
         assert!(parse_args(["read", "0x36020"]).is_err());
+    }
+
+    #[test]
+    fn parses_serve_and_watch_subcommands() {
+        let s_def = parse_args(["serve", "--slot", "0000:03:00.0"]).unwrap();
+        assert_eq!(s_def.slot.as_deref(), Some("0000:03:00.0"));
+        assert_eq!(
+            s_def.command,
+            Command::Serve {
+                window_ms: 100,
+                ttl_min: 15,
+                group: None,
+            }
+        );
+
+        let s_custom = parse_args([
+            "serve",
+            "--slot=0000:03:00.0",
+            "--window-ms",
+            "200",
+            "--ttl-min=5",
+            "--group",
+            "video",
+        ])
+        .unwrap();
+        assert_eq!(
+            s_custom.command,
+            Command::Serve {
+                window_ms: 200,
+                ttl_min: 5,
+                group: Some("video".to_string()),
+            }
+        );
+
+        assert!(parse_args(["serve", "--slot", "0000:03:00.0", "--window-ms", "5"]).is_err());
+        assert!(parse_args(["serve", "--slot", "0000:03:00.0", "--ttl-min", "0"]).is_err());
+        assert!(parse_args(["serve", "--slot", "0000:03:00.0", "--ttl-min", "16"]).is_err());
+        assert!(parse_args(["serve"]).is_err());
+
+        let w_def = parse_args(["watch"]).unwrap();
+        assert_eq!(w_def.slot, None);
+        assert_eq!(
+            w_def.command,
+            Command::Watch {
+                socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+                count: None,
+                raw: false,
+            }
+        );
+
+        let w_custom = parse_args([
+            "watch",
+            "--socket",
+            "/tmp/custom.sock",
+            "--count=10",
+            "--raw",
+        ])
+        .unwrap();
+        assert_eq!(
+            w_custom.command,
+            Command::Watch {
+                socket_path: PathBuf::from("/tmp/custom.sock"),
+                count: Some(10),
+                raw: true,
+            }
+        );
     }
 }
