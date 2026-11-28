@@ -24,12 +24,13 @@ pub use gpu_mmr::{
     is_valid_render_node_name,
 };
 pub use observer::{
-    ACTIVE_BUSY_THRESHOLD, ActivitySignals, BoardTelemetry, CSV_COLUMNS, CardInfo, CsvLogger,
-    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FOLDER_BYTES, ERROR_BACKOFF_MS, FORCE_ON_AUTO_REVERT_MS,
-    GateAction, GateInput, GateState, GfxOffGate, GpuObserver, HOLD_OFF_MS,
-    KFD_REFRESH_INTERVAL_MS, LiveResponse, LogError, LoggingStatus, MATRIX_NOTE,
-    MAX_FRAMES_PER_POLL, MMR_INNER_INTERVAL_MS, MMR_SAMPLES_PER_FRAME, MmrBackend, MmrState,
-    OBSERVER_SCHEMA_VERSION, ObserverClock, ObserverControlState, ObserverEngine, ObserverFrame,
-    ObserverMode, RING_CAPACITY, RealMmrBackend, SAMPLE_PERIOD_MS, SysfsBackend,
-    SystemObserverClock, VIEWER_LEASE_MS, default_log_dir, default_log_dir_for, is_valid_slot,
+    ACTIVE_BUSY_THRESHOLD, ActivitySignals, BoardTelemetry, CSV_COLUMNS, CardInfo,
+    CounterCsvProvider, CounterCsvValues, CsvLogger, DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_FOLDER_BYTES, ERROR_BACKOFF_MS, FORCE_ON_AUTO_REVERT_MS, GateAction, GateInput,
+    GateState, GfxOffGate, GpuObserver, HOLD_OFF_MS, KFD_REFRESH_INTERVAL_MS, LiveResponse,
+    LogError, LoggingStatus, MATRIX_NOTE, MAX_FRAMES_PER_POLL, MMR_INNER_INTERVAL_MS,
+    MMR_SAMPLES_PER_FRAME, MmrBackend, MmrState, OBSERVER_SCHEMA_VERSION, ObserverClock,
+    ObserverControlState, ObserverEngine, ObserverFrame, ObserverMode, RING_CAPACITY,
+    RealMmrBackend, SAMPLE_PERIOD_MS, SysfsBackend, SystemObserverClock, VIEWER_LEASE_MS,
+    default_log_dir, default_log_dir_for, is_valid_slot,
 };

@@ -22,9 +22,27 @@
 +    SePercentages, UnitPercentages, WindowAccumulator,
 @@ -34 +25,0 @@
 -use crate::snapshot::{self, Millis};
-@@ -378,0 +370 @@
+@@ -319,0 +311,13 @@
++/// Optional hardware-counter values recorded in trailing CSV columns (empty when absent).
++#[derive(Debug, Clone, Copy, Default, PartialEq)]
++pub struct CounterCsvValues {
++    pub ic_hit_est_pct: Option<f64>,
++    pub ic_hit_lower_bound_pct: Option<f64>,
++    pub pcie_shader_rd_gbps: Option<f64>,
++    pub pcie_shader_wr_gbps: Option<f64>,
++}
++
++/// Callback supplying optional per-frame hardware-counter CSV values for `(slot, telemetry, now_ms)`.
++pub type CounterCsvProvider =
++    Arc<dyn Fn(&str, &BoardTelemetry, Millis) -> Option<CounterCsvValues> + Send + Sync>;
++
+@@ -333,0 +338,3 @@
++    /// Optional trailing CSV counter values (empty in CSV when absent).
++    #[serde(skip)]
++    pub counter_csv: Option<CounterCsvValues>,
+@@ -378,0 +386 @@
 +    pub chip_layout: Option<ChipLayout>,
-@@ -392,3 +384,4 @@
+@@ -392,3 +400,4 @@
 -/// Default CSV folder: `$XDG_STATE_HOME/home-server-dashboard/gpu-logs/`
 -/// (fallback `$HOME/.local/state/home-server-dashboard/gpu-logs/`).
 -pub fn default_log_dir() -> Option<PathBuf> {
@@ -32,7 +50,7 @@
 +/// `$XDG_STATE_HOME/<app_name>/gpu-logs/` (fallback
 +/// `$HOME/.local/state/<app_name>/gpu-logs/`).
 +pub fn default_log_dir_for(app_name: &str) -> Option<PathBuf> {
-@@ -401 +394,7 @@
+@@ -401 +410,7 @@
 -    Some(base.join("home-server-dashboard").join("gpu-logs"))
 +    Some(base.join(app_name).join("gpu-logs"))
 +}
@@ -41,7 +59,33 @@
 +/// (fallback `$HOME/.local/state/gpu-observer/gpu-logs/`).
 +pub fn default_log_dir() -> Option<PathBuf> {
 +    default_log_dir_for("gpu-observer")
-@@ -1035,0 +1035,9 @@
+@@ -422,2 +437,2 @@
+-/// Exact CSV column list (5 metadata + 24 pipeline units + 52 SE + 26 telemetry = 107).
+-pub const CSV_COLUMNS: [&str; 107] = [
++/// Exact CSV column list (5 metadata + 24 pipeline units + 52 SE + 26 telemetry + 4 counters = 111).
++pub const CSV_COLUMNS: [&str; 111] = [
+@@ -537,0 +553,5 @@
++    // Optional root hardware counters (4; empty when service is absent)
++    "ic_hit_est_pct",
++    "ic_hit_lower_bound_pct",
++    "pcie_shader_rd_gbps",
++    "pcie_shader_wr_gbps",
+@@ -613,0 +634,8 @@
++fn push_opt_f64_2(row: &mut String, val: Option<f64>) {
++    row.push(',');
++    if let Some(v) = val {
++        use std::fmt::Write as _;
++        let _ = write!(row, "{v:.2}");
++    }
++}
++
+@@ -702,0 +731,5 @@
++    let counters = frame.counter_csv.unwrap_or_default();
++    push_opt_f64_1(&mut row, counters.ic_hit_est_pct);
++    push_opt_f64_1(&mut row, counters.ic_hit_lower_bound_pct);
++    push_opt_f64_2(&mut row, counters.pcie_shader_rd_gbps);
++    push_opt_f64_2(&mut row, counters.pcie_shader_wr_gbps);
+@@ -1035,0 +1069,9 @@
 +    /// Reads chip layout on the already-open render node (`AMDGPU_INFO_DEV_INFO`).
 +    /// Never opens a descriptor on its own.
 +    fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
@@ -51,7 +95,7 @@
 +            public_message: "device info not provided by backend".to_string(),
 +        })
 +    }
-@@ -1063,0 +1072,11 @@
+@@ -1063,0 +1106,11 @@
 +    fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
 +        match &self.reader {
 +            Some(r) => r.read_dev_info(),
@@ -63,41 +107,54 @@
 +        }
 +    }
 +
-@@ -1282 +1301 @@
+@@ -1282 +1335 @@
 -        snapshot::now_millis()
 +        now_millis()
-@@ -1306,0 +1326 @@
+@@ -1306,0 +1360 @@
 +    chip_layout: Option<ChipLayout>,
-@@ -1336,0 +1357 @@
+@@ -1336,0 +1391 @@
 +            chip_layout: None,
-@@ -1385,0 +1407 @@
+@@ -1385,0 +1441 @@
 +        self.chip_layout = None;
-@@ -1447,0 +1470 @@
+@@ -1447,0 +1504 @@
 +                self.chip_layout = None;
-@@ -1453,0 +1477 @@
+@@ -1453,0 +1511 @@
 +            self.chip_layout = None;
-@@ -1540,0 +1565,6 @@
+@@ -1540,0 +1599,6 @@
 +                            // Query read-only chip layout once while the render node is open anyway.
 +                            if self.chip_layout.is_none()
 +                                && let Ok(layout) = self.mmr.read_dev_info()
 +                            {
 +                                self.chip_layout = Some(layout);
 +                            }
-@@ -1719,0 +1750 @@
+@@ -1618,0 +1683 @@
++            counter_csv: None,
+@@ -1719,0 +1785 @@
 +            chip_layout: self.chip_layout,
-@@ -1768,0 +1800 @@
+@@ -1768,0 +1835 @@
 +    chip_layout: Option<ChipLayout>,
-@@ -1801,0 +1834 @@
+@@ -1781,0 +1849 @@
++    counter_csv_provider: Option<CounterCsvProvider>,
+@@ -1801,0 +1870 @@
 +        self.chip_layout = None;
-@@ -1853,0 +1887 @@
+@@ -1853,0 +1923 @@
 +            chip_layout: self.chip_layout,
-@@ -1868,0 +1903 @@
+@@ -1868,0 +1939 @@
 +    process_tracker: Mutex<ProcessTracker>,
-@@ -1897,0 +1933 @@
+@@ -1897,0 +1969 @@
 +                chip_layout: None,
-@@ -1920,0 +1957 @@
+@@ -1908,0 +1981 @@
++                counter_csv_provider: None,
+@@ -1920,0 +1994 @@
 +            process_tracker: Mutex::new(ProcessTracker::new()),
-@@ -2033,0 +2071,58 @@
+@@ -2033,0 +2108,65 @@
++    /// Registers an optional provider supplying trailing CSV counter values on each recorded frame.
++    pub fn set_counter_csv_provider(&self, provider: CounterCsvProvider) {
++        let (lock, _) = &*self.shared;
++        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++        guard.counter_csv_provider = Some(provider);
++    }
++
 +    /// Returns the current observer mode without extending the viewer lease.
 +    pub fn mode(&self) -> ObserverMode {
 +        let (lock, _) = &*self.shared;
@@ -156,15 +213,27 @@
 +        Ok(processes)
 +    }
 +
-@@ -2139,0 +2235 @@
+@@ -2131 +2270 @@
+-        let (frame, disappeared) = engine.tick_inner(true, logging_active, false);
++        let (mut frame, disappeared) = engine.tick_inner(true, logging_active, false);
+@@ -2139,0 +2279 @@
 +                guard.chip_layout = engine.chip_layout;
-@@ -2172 +2268 @@
+@@ -2141 +2281,7 @@
+-                if let Some(ref f) = frame {
++                if let Some(ref mut f) = frame {
++                    if let (Some(provider), Some(card)) = (
++                        guard.counter_csv_provider.as_ref(),
++                        guard.active_card.as_ref(),
++                    ) {
++                        f.counter_csv = provider(&card.slot, &f.telemetry, f.t);
++                    }
+@@ -2172 +2318 @@
 -// HTTP routes: /api/gpu/live, /api/gpu/observer, /api/gpu/log
 +// Control state and slot validation
-@@ -2175 +2271 @@
+@@ -2175 +2321 @@
 -/// Reply returned by `POST /api/gpu/observer`.
 +/// Reply returned after changing the observer mode.
-@@ -2183,41 +2278,0 @@
+@@ -2183,41 +2328,0 @@
 -/// Reply returned by `POST /api/gpu/log`.
 -#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 -pub struct LogReply {
@@ -206,7 +275,7 @@
 -    pub after: Option<u64>,
 -}
 -
-@@ -2238,211 +2292,0 @@
+@@ -2238,211 +2342,0 @@
 -fn hex_val(b: u8) -> Option<u8> {
 -    match b {
 -        b'0'..=b'9' => Some(b - b'0'),
@@ -418,14 +487,14 @@
 -    }
 -}
 -
-@@ -2452 +2296 @@
+@@ -2452 +2346 @@
 -    use crate::energy::fixed_offset;
 +    use crate::clock::fixed_offset;
-@@ -2488,0 +2333 @@
+@@ -2488,0 +2383 @@
 +        dev_info_reads: Arc<AtomicUsize>,
-@@ -2493,0 +2339 @@
+@@ -2493,0 +2389 @@
 +        dev_info: Arc<Mutex<Option<ChipLayout>>>,
-@@ -2529,0 +2376,17 @@
+@@ -2529,0 +2426,17 @@
 +        fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
 +            self.counts.dev_info_reads.fetch_add(1, Ordering::SeqCst);
 +            assert!(
@@ -443,10 +512,48 @@
 +                })
 +        }
 +
-@@ -3515 +3378 @@
+@@ -3037,0 +2951 @@
++            counter_csv: None,
+@@ -3041 +2955 @@
+-        // Frame 2: active MMR + throttle names + full telemetry.
++        // Frame 2: active MMR + throttle names + full telemetry + optional counters.
+@@ -3066,0 +2981,6 @@
++            counter_csv: Some(CounterCsvValues {
++                ic_hit_est_pct: Some(82.5),
++                ic_hit_lower_bound_pct: Some(41.2),
++                pcie_shader_rd_gbps: Some(12.34),
++                pcie_shader_wr_gbps: Some(3.45),
++            }),
+@@ -3083 +3003 @@
+-        // Verify idle_gated row has empty cells for MMR units and missing power (never 0 or 65535).
++        // Verify idle_gated row has empty cells for MMR units, missing power, and absent counters.
+@@ -3092,0 +3013,4 @@
++        assert_eq!(row1[CSV_COLUMNS.len() - 4], "");
++        assert_eq!(row1[CSV_COLUMNS.len() - 3], "");
++        assert_eq!(row1[CSV_COLUMNS.len() - 2], "");
++        assert_eq!(row1[CSV_COLUMNS.len() - 1], "");
+@@ -3095 +3019 @@
+-        // Verify active row values.
++        // Verify active row values including trailing hardware-counter columns.
+@@ -3100,2 +3024,10 @@
+-        assert_eq!(row2[CSV_COLUMNS.len() - 2], "PPT0;TEMP_HOTSPOT");
+-        assert_eq!(row2[CSV_COLUMNS.len() - 1], "0x1000000001");
++        let throttle_idx = CSV_COLUMNS
++            .iter()
++            .position(|&c| c == "throttle_names")
++            .unwrap();
++        assert_eq!(row2[throttle_idx], "PPT0;TEMP_HOTSPOT");
++        assert_eq!(row2[throttle_idx + 1], "0x1000000001");
++        assert_eq!(row2[CSV_COLUMNS.len() - 4], "82.5");
++        assert_eq!(row2[CSV_COLUMNS.len() - 3], "41.2");
++        assert_eq!(row2[CSV_COLUMNS.len() - 2], "12.34");
++        assert_eq!(row2[CSV_COLUMNS.len() - 1], "3.45");
+@@ -3141,0 +3074 @@
++            counter_csv: None,
+@@ -3515 +3448 @@
 -    // HTTP route and security tests (Slice 3)
 +    // 5. Core API and DEV_INFO gating tests
-@@ -3518,30 +3380,0 @@
+@@ -3518,30 +3450,0 @@
 -    #[test]
 -    fn parse_live_query_validates_params_strictly() {
 -        assert_eq!(parse_live_query(None).unwrap(), LiveQuery::default());
@@ -477,7 +584,7 @@
 -        assert!(parse_live_query(Some("slot")).is_err());
 -    }
 -
-@@ -3574,24 +3407,16 @@
+@@ -3574,24 +3477,16 @@
 -    async fn call_route(
 -        router: &Router,
 -        peer: SocketAddr,
@@ -518,9 +625,9 @@
 +        };
 +        *counts.dev_info.lock().unwrap() = Some(rx9070xt);
 +        let logger = CsvLogger::with_caps_and_clock(
-@@ -3600,0 +3426 @@
+@@ -3600,0 +3496 @@
 +            Box::new(fixed_offset(0)),
-@@ -3602,11 +3428 @@
+@@ -3602,11 +3498 @@
 -        // Trigger an MMR open error containing a local /dev/dri path so we can verify
 -        // Tailnet viewers receive only the sanitized public message.
 -        *sysfs_state.telemetry.lock().unwrap() = BoardTelemetry {
@@ -533,7 +640,7 @@
 -            public_message: "GPU register reader lacks render-node permission".into(),
 -        });
 +        let mut engine = ObserverEngine::new(Box::new(sysfs), Box::new(mmr), clock.clone(), logger);
-@@ -3614,16 +3430,5 @@
+@@ -3614,16 +3500,5 @@
 -        let router = routes(Arc::clone(&observer));
 -        let local: SocketAddr = "127.0.0.1:41000".parse().unwrap();
 -        let tailnet: SocketAddr = "100.64.0.5:41001".parse().unwrap();
@@ -555,7 +662,7 @@
 +        let _ = engine.tick(false).unwrap();
 +        assert_eq!(counts.opens.load(Ordering::SeqCst), 0);
 +        assert_eq!(counts.dev_info_reads.load(Ordering::SeqCst), 0);
-@@ -3631,3 +3436,4 @@
+@@ -3631,3 +3506,4 @@
 -            hdrs.get(header::CACHE_CONTROL)
 -                .and_then(|v| v.to_str().ok()),
 -            Some("no-store")
@@ -563,7 +670,7 @@
 +                .build_live_response(None, true, clock.now_ms())
 +                .chip_layout,
 +            None
-@@ -3636,25 +3442,12 @@
+@@ -3636,25 +3512,12 @@
 -        let mut local_body = serde_json::json!({});
 -        for _ in 0..30 {
 -            let req = axum::http::Request::builder()
@@ -601,7 +708,7 @@
 +                .build_live_response(None, true, clock.now_ms())
 +                .chip_layout,
 +            Some(rx9070xt)
-@@ -3663,17 +3456,14 @@
+@@ -3663,17 +3526,14 @@
 -        // Tailnet peer sees controllable=false, path=null, filename kept, no /dev/dri path.
 -        let req = axum::http::Request::builder()
 -            .method("GET")
@@ -633,7 +740,7 @@
 +                .build_live_response(None, true, clock.now_ms())
 +                .chip_layout,
 +            Some(rx9070xt)
-@@ -3682,10 +3472,6 @@
+@@ -3682,10 +3542,6 @@
 -        // Unknown query parameter -> 400 JSON.
 -        let req = axum::http::Request::builder()
 -            .method("GET")
@@ -650,7 +757,7 @@
 +        let _ = engine.tick(false).unwrap();
 +        assert_eq!(counts.opens.load(Ordering::SeqCst), 2);
 +        assert_eq!(counts.dev_info_reads.load(Ordering::SeqCst), 1);
-@@ -3693 +3479,8 @@
+@@ -3693 +3549,8 @@
 -        observer.shutdown();
 +        // Switching slots clears the cached layout.
 +        engine.set_mode(ObserverMode::Auto, Some("0000:04:00.0".to_string()));
@@ -660,7 +767,7 @@
 +                .chip_layout,
 +            None
 +        );
-@@ -3697,5 +3490,23 @@
+@@ -3697,5 +3560,23 @@
 -    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 -    async fn post_observer_and_log_enforce_local_only_security_rules() {
 -        let dir = scratch_dir("route-post-security");
@@ -689,9 +796,9 @@
 +        let clock = ScriptedClock::new(10_000);
 +        let logger = CsvLogger::with_caps_and_clock(
 +            dir.join("logs"),
-@@ -3703,0 +3515 @@
+@@ -3703,0 +3585 @@
 +            Box::new(fixed_offset(0)),
-@@ -3705,4 +3517,8 @@
+@@ -3705,4 +3587,8 @@
 -        let router = routes(Arc::clone(&observer));
 -        let local: SocketAddr = "127.0.0.1:42000".parse().unwrap();
 -        let tailnet: SocketAddr = "100.64.0.5:42001".parse().unwrap();
@@ -704,7 +811,7 @@
 +            10,
 +        )
 +        .unwrap();
-@@ -3710,122 +3526,4 @@
+@@ -3710,122 +3596,4 @@
 -        let cases = [
 -            // Non-loopback peers
 -            (
@@ -831,7 +938,7 @@
 +        assert!(!observer.logging_status().active);
 +        assert_eq!(observer.chip_layout(), None);
 +        assert!(observer.list_programs_from(&proc_root).unwrap().is_empty());
-@@ -3833,31 +3531,4 @@
+@@ -3833,31 +3601,4 @@
 -        // Verify none of the refused requests mutated state.
 -        let check_req = axum::http::Request::builder()
 -            .method("GET")
@@ -867,7 +974,7 @@
 +        let started = observer.start_logging(None).unwrap();
 +        assert!(started.active);
 +        assert!(observer.logging_status().active);
-@@ -3865,17 +3536,8 @@
+@@ -3865,17 +3606,8 @@
 -        // Valid loopback POST /api/gpu/observer updates mode cleanly.
 -        for (mode_str, expected) in [("force_on", "force_on"), ("off", "off"), ("auto", "auto")] {
 -            let req = axum::http::Request::builder()
@@ -893,13 +1000,13 @@
 +        while observer.chip_layout().is_none() && std::time::Instant::now() < deadline {
 +            let _ = observer.get_live(None, None, true);
 +            thread::sleep(Duration::from_millis(10));
-@@ -3882,0 +3545,5 @@
+@@ -3882,0 +3615,5 @@
 +        assert_eq!(observer.chip_layout(), Some(layout));
 +        assert_eq!(
 +            observer.get_live(None, None, true).chip_layout,
 +            Some(layout)
 +        );
-@@ -3884,27 +3551,20 @@
+@@ -3884,27 +3621,20 @@
 -        // Valid loopback POST /api/gpu/log: start -> 200, double start -> 409, stop -> 200, double stop -> 200.
 -        let post_log = |payload: &str| {
 -            axum::http::Request::builder()
@@ -947,7 +1054,7 @@
 +            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t9\ndrm-resident-vram:\t8192 KiB\ndrm-engine-gfx:\t100000000 ns\n",
 +        )
 +        .unwrap();
-@@ -3912,3 +3572,4 @@
+@@ -3912,3 +3642,4 @@
 -        observer.shutdown();
 -        let _ = fs::remove_dir_all(&dir);
 -    }
@@ -955,7 +1062,7 @@
 +        assert_eq!(p1.len(), 1);
 +        assert_eq!(p1[0].name, "render-app");
 +        assert_eq!(p1[0].gfx.state, fdinfo::RateState::Pending);
-@@ -3916,19 +3577,28 @@
+@@ -3916,19 +3647,28 @@
 -    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 -    async fn post_log_returns_507_when_size_cap_cannot_fit_header() {
 -        let dir = scratch_dir("route-log-cap-507");
