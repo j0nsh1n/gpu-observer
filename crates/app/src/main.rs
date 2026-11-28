@@ -5,6 +5,7 @@
 //! navigation and new windows, enforces a single instance, and stops any
 //! active CSV recording cleanly when closed.
 
+mod presence;
 mod shell;
 mod state;
 
@@ -61,6 +62,14 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Held for the whole run so the dashboard pauses its own observer while this app is open.
+    let _presence = presence::default_lock_path().and_then(|path| match presence::acquire(&path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("gpu-observer: could not take {}: {error}", path.display());
+            None
+        }
+    });
     let app_state = AppState::new_system()?;
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {

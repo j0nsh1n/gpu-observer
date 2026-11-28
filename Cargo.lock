@@ -1400,6 +1400,7 @@ dependencies = [
 name = "gpu-observer"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "observer-core",
  "serde",
  "serde_json",
