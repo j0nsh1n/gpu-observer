@@ -1,0 +1,34 @@
+# GPU Observer
+
+A desktop window that shows what an AMD Radeon GPU is doing, live: a chip diagram of the card lit by how busy each
+part is, per-unit busy bars, clocks, temperatures, power, VRAM, the programs using the card, and a button that records
+every reading to a CSV file. Built and tested on an RX 9070 XT (RDNA 4, gfx1201) under Linux.
+
+It only reads. It opens the card's render node read-only, only while the GPU is busy (or you switch it to "Always on")
+and the window is open, so an idle card can still power down. No root, no network.
+
+## Platform
+
+Linux with the `amdgpu` kernel driver. The busy bars need a GFX12 (RDNA 4) card; other cards get clocks, temperatures
+and power only. It does not run on Windows as is: see [PORTING.md](PORTING.md).
+
+## Build (Linux)
+
+Needs Rust 1.98 or newer and the Tauri 2 Linux libraries (WebKitGTK 4.1 and GTK 3 development packages, e.g.
+`webkit2gtk4.1-devel gtk3-devel` on Fedora or `libwebkit2gtk-4.1-dev libgtk-3-dev` on Debian/Ubuntu).
+
+```sh
+cargo build --release --locked
+./target/release/gpu-observer
+```
+
+Checks: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and
+`node tests/page_fixture.js` (Node, no packages) for the page.
+
+## Layout
+
+- `crates/observer-core`: the reader (render-node register reads, `gpu_metrics` decoding, per-process GPU usage) and
+  the sampler, gate and CSV logger. No GUI code.
+- `crates/app`: the Tauri window. `ui/` is plain HTML, CSS and JavaScript with no bundler and no network requests.
+
+Licence: MIT (see [LICENSE](LICENSE)).
