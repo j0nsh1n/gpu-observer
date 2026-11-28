@@ -1,0 +1,727 @@
+//! In-process application state and command logic for the GPU Observer desktop app.
+//!
+//! Keeps command handlers decoupled from Tauri window handles so every gate,
+//! lease, recording, and metadata rule can be verified with fake backends.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use observer_core::observer::LinuxSysfsBackend;
+use observer_core::{
+    CardInfo, ChipLayout, GpuObserver, GpuProcess, LiveResponse, LoggingStatus, Millis,
+    ObserverClock, ObserverControlState, ObserverMode, SysfsBackend, SystemObserverClock,
+    default_log_dir,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::shell::is_window_viewing;
+
+/// Minimum interval between `/proc/<pid>/fdinfo` program scans during 10 Hz live polling.
+pub const PROGRAMS_REFRESH_MS: u64 = 2_000;
+
+/// Read-only card metadata collected from sysfs (never opens render nodes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardMetadata {
+    pub card: Option<String>,
+    pub slot: Option<String>,
+    pub model: Option<String>,
+    pub pci_id: Option<String>,
+    pub gc_version: Option<String>,
+    pub mmr_supported: bool,
+    pub vram_total_bytes: Option<u64>,
+}
+
+/// Seam for read-only sysfs card metadata lookup in `app_info`.
+pub trait CardProbe: Send + Sync {
+    fn probe(&self) -> CardMetadata;
+}
+
+/// Production sysfs probe reading `/sys/class/drm` without opening any DRM device.
+pub struct SysfsCardProbe {
+    drm_root: PathBuf,
+    kfd_proc_root: PathBuf,
+}
+
+impl SysfsCardProbe {
+    pub fn system() -> Self {
+        Self::new(
+            PathBuf::from("/sys/class/drm"),
+            PathBuf::from("/sys/class/kfd/kfd/proc"),
+        )
+    }
+
+    pub fn new(drm_root: PathBuf, kfd_proc_root: PathBuf) -> Self {
+        SysfsCardProbe {
+            drm_root,
+            kfd_proc_root,
+        }
+    }
+}
+
+fn pick_default_card(cards: &[CardInfo]) -> Option<&CardInfo> {
+    cards
+        .iter()
+        .find(|c| !c.integrated && c.gfx12_target().is_some())
+        .or_else(|| cards.iter().find(|c| !c.integrated))
+        .or_else(|| cards.first())
+}
+
+fn parse_uevent_pci_id(device_dir: &std::path::Path) -> Option<String> {
+    let text = fs::read_to_string(device_dir.join("uevent")).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("PCI_ID="))
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+fn read_vram_total(device_dir: &std::path::Path) -> Option<u64> {
+    fs::read_to_string(device_dir.join("mem_info_vram_total"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+impl CardProbe for SysfsCardProbe {
+    fn probe(&self) -> CardMetadata {
+        let backend = LinuxSysfsBackend::new(self.drm_root.clone(), self.kfd_proc_root.clone());
+        let cards = backend.discover_cards();
+        let Some(card) = pick_default_card(&cards) else {
+            return CardMetadata::default();
+        };
+        CardMetadata {
+            card: Some(card.card.clone()),
+            slot: Some(card.slot.clone()),
+            model: Some(card.model.clone()),
+            pci_id: parse_uevent_pci_id(&card.device_dir),
+            gc_version: card.gc_version().map(str::to_string),
+            mmr_supported: card.gfx12_target().is_some(),
+            vram_total_bytes: read_vram_total(&card.device_dir),
+        }
+    }
+}
+
+/// Reply for the `app_info` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppInfo {
+    pub version: String,
+    pub card: Option<String>,
+    pub slot: Option<String>,
+    pub model: Option<String>,
+    pub pci_id: Option<String>,
+    pub gc_version: Option<String>,
+    pub mmr_supported: bool,
+    pub chip_layout: Option<ChipLayout>,
+    pub vram_total_bytes: Option<u64>,
+    pub log_dir: Option<String>,
+}
+
+/// Action accepted by `observer_log`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogAction {
+    Start,
+    Stop,
+}
+
+/// Reply for `observer_live`: paused without a lease when the window is hidden
+/// or minimised, otherwise the live observer payload plus ranked GPU programs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum ObserverLiveReply {
+    Paused {
+        paused: bool,
+        mode: ObserverMode,
+        logging: LoggingStatus,
+    },
+    Live {
+        paused: bool,
+        #[serde(flatten)]
+        live: Box<LiveResponse>,
+        programs: Vec<GpuProcess>,
+        programs_error: Option<String>,
+    },
+}
+
+impl ObserverLiveReply {
+    #[cfg(test)]
+    pub fn is_paused(&self) -> bool {
+        matches!(self, ObserverLiveReply::Paused { .. })
+    }
+
+    pub fn is_recording(&self) -> bool {
+        match self {
+            ObserverLiveReply::Paused { logging, .. } => logging.active,
+            ObserverLiveReply::Live { live, .. } => live.logging.active,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProgramsCache {
+    last_scan_ms: Option<Millis>,
+    programs: Vec<GpuProcess>,
+    error: Option<String>,
+}
+
+/// Shared state held by the Tauri process.
+pub struct AppState {
+    observer: Arc<GpuObserver>,
+    probe: Arc<dyn CardProbe>,
+    proc_root: PathBuf,
+    log_dir: Option<PathBuf>,
+    clock: Arc<dyn ObserverClock>,
+    programs_cache: Mutex<ProgramsCache>,
+    title_recording: AtomicBool,
+}
+
+impl AppState {
+    /// Creates the production state with the real dormant `GpuObserver`.
+    pub fn new_system() -> io::Result<Self> {
+        let log_dir = default_log_dir()
+            .ok_or_else(|| io::Error::other("could not resolve XDG_STATE_HOME or HOME"))?;
+        let observer = Arc::new(GpuObserver::spawn(log_dir.clone())?);
+        Ok(Self::with_components(
+            observer,
+            Arc::new(SysfsCardProbe::system()),
+            PathBuf::from("/proc"),
+            Some(log_dir),
+            Arc::new(SystemObserverClock),
+        ))
+    }
+
+    /// Creates state with injected backends for deterministic testing.
+    pub fn with_components(
+        observer: Arc<GpuObserver>,
+        probe: Arc<dyn CardProbe>,
+        proc_root: PathBuf,
+        log_dir: Option<PathBuf>,
+        clock: Arc<dyn ObserverClock>,
+    ) -> Self {
+        AppState {
+            observer,
+            probe,
+            proc_root,
+            log_dir,
+            clock,
+            programs_cache: Mutex::new(ProgramsCache::default()),
+            title_recording: AtomicBool::new(false),
+        }
+    }
+
+    /// Handles `observer_live(after)`.
+    ///
+    /// When the window is hidden or minimised, returns `{ paused: true }`
+    /// without refreshing the viewer lease or scanning `/proc`.
+    pub fn observer_live(
+        &self,
+        after: Option<u64>,
+        visible: bool,
+        minimized: bool,
+    ) -> ObserverLiveReply {
+        if !is_window_viewing(visible, minimized) {
+            return ObserverLiveReply::Paused {
+                paused: true,
+                mode: self.observer.mode(),
+                logging: self.observer.logging_status(),
+            };
+        }
+        let live = self.observer.get_live(None, after, true);
+        let (programs, programs_error) = self.cached_programs();
+        ObserverLiveReply::Live {
+            paused: false,
+            live: Box::new(live),
+            programs,
+            programs_error,
+        }
+    }
+
+    /// Handles `observer_mode(mode)`.
+    pub fn observer_mode(&self, mode: ObserverMode) -> ObserverControlState {
+        self.observer.set_mode_state(mode, None)
+    }
+
+    /// Handles `observer_log(action)`.
+    pub fn observer_log(&self, action: LogAction) -> Result<LoggingStatus, String> {
+        match action {
+            LogAction::Start => self
+                .observer
+                .start_logging(None)
+                .map_err(|err| err.to_string()),
+            LogAction::Stop => Ok(self.observer.stop_logging()),
+        }
+    }
+
+    /// Handles `app_info()`. Does not refresh the viewer lease or open any render node.
+    pub fn app_info(&self) -> AppInfo {
+        let meta = self.probe.probe();
+        AppInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            card: meta.card,
+            slot: meta.slot,
+            model: meta.model,
+            pci_id: meta.pci_id,
+            gc_version: meta.gc_version,
+            mmr_supported: meta.mmr_supported,
+            chip_layout: self.observer.chip_layout(),
+            vram_total_bytes: meta.vram_total_bytes,
+            log_dir: self.log_dir.as_ref().map(|p| p.display().to_string()),
+        }
+    }
+
+    /// Returns `true` when the recorded title state changed and the window
+    /// title should be updated.
+    pub fn take_title_change(&self, recording: bool) -> bool {
+        self.title_recording.swap(recording, Ordering::Relaxed) != recording
+    }
+
+    /// Stops the background observer thread, closes any open render node, and
+    /// flushes and closes any active CSV recording with reason `"shutdown"`.
+    pub fn shutdown(&self) {
+        self.observer.shutdown();
+    }
+
+    fn cached_programs(&self) -> (Vec<GpuProcess>, Option<String>) {
+        let now_ms = self.clock.now_ms();
+        let needs_scan = {
+            let cache = self
+                .programs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache
+                .last_scan_ms
+                .is_none_or(|prev| now_ms.saturating_sub(prev) >= PROGRAMS_REFRESH_MS)
+        };
+        if needs_scan {
+            let scan = self.observer.list_programs_from(&self.proc_root);
+            let mut cache = self
+                .programs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.last_scan_ms = Some(now_ms);
+            match scan {
+                Ok(list) => {
+                    cache.programs = list;
+                    cache.error = None;
+                }
+                Err(err) => {
+                    cache.error = Some(err);
+                }
+            }
+            (cache.programs.clone(), cache.error.clone())
+        } else {
+            let cache = self
+                .programs_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (cache.programs.clone(), cache.error.clone())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use observer_core::clock::fixed_offset;
+    use observer_core::{
+        BoardTelemetry, CsvLogger, DiscoveryResult, Gfx12Target, MmrBackend, MmrError, MmrState,
+        RawGfx12Sample,
+    };
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    use std::thread;
+    use std::time::Duration;
+
+    const TEST_SLOT: &str = "0000:03:00.0";
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("home-server-dashboard-scratch")
+            .join("gpu-observer")
+            .join("app")
+            .join("s2")
+            .join(format!("test-{label}-{n}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    struct TestClock {
+        now_ms: AtomicU64,
+    }
+
+    impl TestClock {
+        fn new(start: Millis) -> Arc<Self> {
+            Arc::new(TestClock {
+                now_ms: AtomicU64::new(start),
+            })
+        }
+
+        fn advance(&self, delta: u64) {
+            self.now_ms.fetch_add(delta, Ordering::SeqCst);
+        }
+    }
+
+    impl ObserverClock for TestClock {
+        fn now_ms(&self) -> Millis {
+            self.now_ms.load(Ordering::SeqCst)
+        }
+
+        fn sleep_ms(&self, _ms: u64) {}
+    }
+
+    struct FakeSysfs {
+        busy_pct: Arc<AtomicU64>,
+    }
+
+    impl FakeSysfs {
+        fn new(busy_pct: u32) -> (Self, Arc<AtomicU64>) {
+            let busy = Arc::new(AtomicU64::new(u64::from(busy_pct)));
+            (
+                FakeSysfs {
+                    busy_pct: Arc::clone(&busy),
+                },
+                busy,
+            )
+        }
+    }
+
+    impl SysfsBackend for FakeSysfs {
+        fn discover_cards(&self) -> Vec<CardInfo> {
+            vec![CardInfo {
+                slot: TEST_SLOT.to_string(),
+                card: "card1".to_string(),
+                model: "Radeon RX 9070 XT".to_string(),
+                integrated: false,
+                device_dir: PathBuf::from("/nonexistent"),
+                discovery: DiscoveryResult::Supported(Gfx12Target {
+                    gc_version: "12.0.1".to_string(),
+                    gc_base: 0,
+                    sdma0_base: Some(0),
+                    sdma1_base: Some(0),
+                    render_node: "renderD128".to_string(),
+                }),
+            }]
+        }
+
+        fn read_telemetry(&self, _card: &CardInfo) -> (BoardTelemetry, Option<u32>) {
+            let busy = self.busy_pct.load(Ordering::SeqCst) as u32;
+            (
+                BoardTelemetry {
+                    gpu_busy_percent: Some(busy),
+                    umc_busy_percent: Some(busy / 2),
+                    gfxclk_mhz: Some(2850),
+                    reported_power_w: Some(290),
+                    temp_hotspot_c: Some(82),
+                    temp_edge_c: Some(61),
+                    vram_used_bytes: Some(4 * 1024 * 1024 * 1024),
+                    vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                },
+                Some(busy / 2),
+            )
+        }
+
+        fn has_active_kfd_client(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeMmrCounters {
+        opens: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+        is_open: Arc<AtomicBool>,
+    }
+
+    struct FakeMmr {
+        counters: FakeMmrCounters,
+        layout: ChipLayout,
+    }
+
+    impl FakeMmr {
+        fn new() -> (Self, FakeMmrCounters) {
+            let counters = FakeMmrCounters::default();
+            let layout = ChipLayout {
+                num_shader_engines: 4,
+                num_shader_arrays_per_engine: 2,
+                cu_active_number: 64,
+                num_rb_pipes: 16,
+                gl2c_cache_size: 8 * 1024 * 1024,
+                mall_size: 64 * 1024 * 1024,
+            };
+            (
+                FakeMmr {
+                    counters: counters.clone(),
+                    layout,
+                },
+                counters,
+            )
+        }
+    }
+
+    impl MmrBackend for FakeMmr {
+        fn open(&mut self, _target: &Gfx12Target) -> Result<(), MmrError> {
+            self.counters.opens.fetch_add(1, Ordering::SeqCst);
+            self.counters.is_open.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn read_sample(&mut self) -> Result<RawGfx12Sample, MmrError> {
+            Ok(RawGfx12Sample {
+                grbm_status: (1 << 31) | (1 << 22),
+                grbm_status2: 1 << 30,
+                grbm_status_se: [1 << 27; 4],
+                cp_cpc_busy_stat: 0,
+                sdma0_status: Some(1),
+                sdma1_status: Some(1),
+            })
+        }
+
+        fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
+            Ok(self.layout)
+        }
+
+        fn close(&mut self) {
+            if self.counters.is_open.swap(false, Ordering::SeqCst) {
+                self.counters.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn is_open(&self) -> bool {
+            self.counters.is_open.load(Ordering::SeqCst)
+        }
+    }
+
+    struct StaticProbe;
+
+    impl CardProbe for StaticProbe {
+        fn probe(&self) -> CardMetadata {
+            CardMetadata {
+                card: Some("card1".to_string()),
+                slot: Some(TEST_SLOT.to_string()),
+                model: Some("Radeon RX 9070 XT".to_string()),
+                pci_id: Some("1002:7550".to_string()),
+                gc_version: Some("12.0.1".to_string()),
+                mmr_supported: true,
+                vram_total_bytes: Some(16 * 1024 * 1024 * 1024),
+            }
+        }
+    }
+
+    fn build_test_state(
+        label: &str,
+        busy_pct: u32,
+    ) -> (AppState, FakeMmrCounters, Arc<TestClock>, PathBuf) {
+        let root = scratch_dir(label);
+        let log_dir = root.join("logs");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(&proc_dir).unwrap();
+        let clock = TestClock::new(1_700_000_000_000);
+        let (sysfs, _busy) = FakeSysfs::new(busy_pct);
+        let (mmr, counters) = FakeMmr::new();
+        let logger = CsvLogger::with_caps_and_clock(
+            log_dir.clone(),
+            10 * 1024 * 1024,
+            50 * 1024 * 1024,
+            Box::new(fixed_offset(0)),
+        );
+        let observer = Arc::new(
+            GpuObserver::spawn_with_backends(
+                Box::new(sysfs),
+                Box::new(mmr),
+                clock.clone(),
+                logger,
+                10,
+            )
+            .unwrap(),
+        );
+        let state = AppState::with_components(
+            observer,
+            Arc::new(StaticProbe),
+            proc_dir,
+            Some(log_dir),
+            clock.clone(),
+        );
+        (state, counters, clock, root)
+    }
+
+    fn wait_for_frames(state: &AppState, min_frames: usize) -> ObserverLiveReply {
+        let mut last = state.observer_live(None, true, false);
+        for _ in 0..80 {
+            if let ObserverLiveReply::Live { ref live, .. } = last
+                && live.frames.len() >= min_frames
+            {
+                return last;
+            }
+            thread::sleep(Duration::from_millis(15));
+            last = state.observer_live(None, true, false);
+        }
+        last
+    }
+
+    #[test]
+    fn hidden_or_minimized_window_gives_no_lease_and_never_opens_node() {
+        let (state, counters, _clock, root) = build_test_state("hidden", 80);
+        state.observer_mode(ObserverMode::ForceOn);
+
+        let hidden = state.observer_live(None, false, false);
+        assert!(hidden.is_paused());
+        let minimized = state.observer_live(None, true, true);
+        assert!(minimized.is_paused());
+
+        let json = serde_json::to_value(&hidden).unwrap();
+        assert_eq!(json["paused"], serde_json::Value::Bool(true));
+
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            counters.opens.load(Ordering::SeqCst),
+            0,
+            "hidden/minimized calls must never refresh the lease or open MMR"
+        );
+        assert!(!counters.is_open.load(Ordering::SeqCst));
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn off_mode_never_opens_render_node() {
+        let (state, counters, _clock, root) = build_test_state("off", 95);
+        let ctrl = state.observer_mode(ObserverMode::Off);
+        assert_eq!(ctrl.mode, ObserverMode::Off);
+
+        let reply = wait_for_frames(&state, 1);
+        match reply {
+            ObserverLiveReply::Live { live, .. } => {
+                assert_eq!(live.mode, ObserverMode::Off);
+                assert!(!live.frames.is_empty());
+                assert_eq!(live.frames[0].mmr_state, MmrState::IdleGated);
+            }
+            ObserverLiveReply::Paused { .. } => panic!("expected live reply"),
+        }
+        assert_eq!(
+            counters.opens.load(Ordering::SeqCst),
+            0,
+            "Off mode must never open the render node"
+        );
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_stops_and_flushes_active_recording() {
+        let (state, counters, _clock, root) = build_test_state("close-rec", 85);
+        let status = state.observer_log(LogAction::Start).unwrap();
+        assert!(status.active);
+        let path = PathBuf::from(status.path.expect("recording path"));
+
+        // Wait until at least one frame has been written to the CSV.
+        for _ in 0..80 {
+            if state.observer.logging_status().rows >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            state.observer.logging_status().rows >= 1,
+            "expected at least one CSV row before shutdown"
+        );
+
+        state.shutdown();
+        let final_status = state.observer.logging_status();
+        assert!(!final_status.active);
+        assert_eq!(final_status.stopped_reason.as_deref(), Some("shutdown"));
+        assert!(!counters.is_open.load(Ordering::SeqCst));
+
+        let csv_text = fs::read_to_string(&path).unwrap();
+        assert!(csv_text.ends_with('\n'));
+        assert!(csv_text.lines().count() >= 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_info_reports_metadata_and_chip_layout_without_opening_node() {
+        let (state, counters, _clock, root) = build_test_state("app-info", 90);
+        let before = state.app_info();
+        assert_eq!(before.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(before.card.as_deref(), Some("card1"));
+        assert_eq!(before.pci_id.as_deref(), Some("1002:7550"));
+        assert!(before.mmr_supported);
+        assert!(before.chip_layout.is_none());
+        assert_eq!(counters.opens.load(Ordering::SeqCst), 0);
+
+        // Once a visible viewer wakes the busy card, chip_layout populates via AMDGPU_INFO_DEV_INFO.
+        let _ = wait_for_frames(&state, 1);
+        let after = state.app_info();
+        let layout = after.chip_layout.expect("chip layout after MMR open");
+        assert_eq!(layout.num_shader_engines, 4);
+        assert_eq!(layout.num_shader_arrays_per_engine, 2);
+        assert_eq!(layout.cu_active_number, 64);
+        assert_eq!(layout.num_rb_pipes, 16);
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn observer_live_includes_programs_list_from_proc_fdinfo() {
+        let (state, _counters, clock, root) = build_test_state("progs", 0);
+        let proc_root = root.join("proc");
+        let pdir = proc_root.join("4242");
+        fs::create_dir_all(pdir.join("fd")).unwrap();
+        fs::create_dir_all(pdir.join("fdinfo")).unwrap();
+        fs::write(pdir.join("comm"), "game.exe\n").unwrap();
+        symlink("/dev/dri/renderD128", pdir.join("fd").join("7")).unwrap();
+        fs::write(
+            pdir.join("fdinfo").join("7"),
+            format!(
+                "drm-driver:\tamdgpu\ndrm-pdev:\t{TEST_SLOT}\ndrm-client-id:\t9\ndrm-resident-vram:\t524288 KiB\ndrm-engine-gfx:\t100000000 ns\n"
+            ),
+        )
+        .unwrap();
+
+        // First visible call discovers the active card; wait for worker to publish card slot.
+        let _ = wait_for_frames(&state, 1);
+        clock.advance(PROGRAMS_REFRESH_MS + 100);
+        let r1 = state.observer_live(None, true, false);
+        match r1 {
+            ObserverLiveReply::Live { programs, .. } => {
+                assert_eq!(programs.len(), 1);
+                assert_eq!(programs[0].name, "game.exe");
+                assert_eq!(programs[0].pid, 4242);
+            }
+            ObserverLiveReply::Paused { .. } => panic!("expected live reply"),
+        }
+
+        // Advance engine counter and clock to verify rate calculation on next refresh.
+        fs::write(
+            pdir.join("fdinfo").join("7"),
+            format!(
+                "drm-driver:\tamdgpu\ndrm-pdev:\t{TEST_SLOT}\ndrm-client-id:\t9\ndrm-resident-vram:\t524288 KiB\ndrm-engine-gfx:\t1100000000 ns\n"
+            ),
+        )
+        .unwrap();
+        clock.advance(PROGRAMS_REFRESH_MS);
+        let r2 = state.observer_live(None, true, false);
+        match r2 {
+            ObserverLiveReply::Live { programs, .. } => {
+                assert_eq!(programs.len(), 1);
+                let pct = programs[0].gfx.percent.expect("gfx rate after 2nd scan");
+                assert!((pct - 50.0).abs() < 1.0, "expected ~50%, got {pct}");
+            }
+            ObserverLiveReply::Paused { .. } => panic!("expected live reply"),
+        }
+
+        state.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+}
