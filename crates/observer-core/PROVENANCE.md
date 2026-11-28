@@ -1,6 +1,6 @@
 # observer-core Provenance
 
-- **Source repository:** `/home/jonathans/Projects/personal/home-server-dashboard`
+- **Source repository:** `home-server-dashboard` (a local checkout; not included)
 - **Source commit:** `ecb1101` (merge of GPU Observer Phase 1)
 - **Drift check:** run `scripts/check-drift.sh` (compares every copied file against `ecb1101` and exits non-zero on any difference outside `crates/observer-core/provenance/*.diff`).
 

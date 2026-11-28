@@ -8,7 +8,7 @@ set -euo pipefail
 SOURCE_COMMIT="ecb1101"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DASHBOARD_REPO="${1:-${DASHBOARD_REPO:-/home/jonathans/Projects/personal/home-server-dashboard}}"
+DASHBOARD_REPO="${1:-${DASHBOARD_REPO:-$HOME/Projects/personal/home-server-dashboard}}"
 PROV_DIR="$REPO_ROOT/crates/observer-core/provenance"
 
 if ! git -C "$DASHBOARD_REPO" cat-file -e "${SOURCE_COMMIT}^{commit}" 2>/dev/null; then
