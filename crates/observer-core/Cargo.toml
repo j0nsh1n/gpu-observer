@@ -1,0 +1,9 @@
+[package]
+name = "observer-core"
+description = "Read-only GPU observer core shared by the gpu-observer app (and later the dashboard)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

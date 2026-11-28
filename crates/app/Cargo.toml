@@ -1,0 +1,10 @@
+[package]
+name = "gpu-observer"
+description = "Desktop window that watches an AMD GPU's units live; reads the card itself, no server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+observer-core = { path = "../observer-core" }

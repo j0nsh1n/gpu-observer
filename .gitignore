@@ -1,0 +1,10 @@
+/target/
+# Local agent notes and multi-model handoffs (never commit)
+notes.md
+.handoff/
+RACE-RESULT.md
+*.bak
+*.bak-*
+# Claude Code helper copies (slice-worker)
+.claude/worktrees/
+.traceworks/
