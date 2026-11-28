@@ -19,7 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::counters::CountersClient;
 
-pub const PKEXEC_BIN: &str = "pkexec";
+/// Absolute path: a PATH lookup could pick up a look-alike prompt planted earlier in the user's PATH.
+pub const PKEXEC_BIN: &str = "/usr/bin/pkexec";
 pub const COUNTERS_HELPER_PATH: &str = "/usr/local/libexec/gpu-counters";
 pub const COUNTERS_WINDOW_MS_ARG: &str = "100";
 pub const COUNTERS_TTL_MIN_ARG: &str = "15";
@@ -440,7 +441,7 @@ mod tests {
     #[test]
     fn build_pkexec_launch_spec_uses_exact_fixed_argv() {
         let spec = build_pkexec_launch_spec("0000:03:00.0").expect("valid slot");
-        assert_eq!(spec.program, "pkexec");
+        assert_eq!(spec.program, "/usr/bin/pkexec");
         assert_eq!(
             spec.args,
             vec![
