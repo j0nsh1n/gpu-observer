@@ -15,3 +15,14 @@ publish = false
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 libc = "=0.2.191"
+tauri = { version = "=2.12.5", default-features = false, features = [
+  "wry",
+  "compression",
+  "common-controls-v6",
+  "dynamic-acl",
+  "x11",
+  "dbus",
+  "custom-protocol",
+] }
+tauri-plugin-single-instance = "=2.5.4"
+tauri-build = "=2.7.4"

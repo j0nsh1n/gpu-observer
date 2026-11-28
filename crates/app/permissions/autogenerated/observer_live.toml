@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-observer-live"
+description = "Enables the observer_live command without any pre-configured scope."
+commands.allow = ["observer_live"]
+
+[[permission]]
+identifier = "deny-observer-live"
+description = "Denies the observer_live command without any pre-configured scope."
+commands.deny = ["observer_live"]

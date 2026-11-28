@@ -8,3 +8,10 @@ publish.workspace = true
 
 [dependencies]
 observer-core = { path = "../observer-core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-single-instance.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
