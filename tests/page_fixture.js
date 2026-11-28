@@ -425,6 +425,7 @@ function makeIdleFrame(seq, t) {
       return logging;
     }
     if (cmd === "observer_live") return nextLiveReply;
+    if (cmd === "counters_enable") return { state: "starting", message: null };
     throw new Error("unexpected command: " + cmd);
   }
 
@@ -479,7 +480,70 @@ function makeIdleFrame(seq, t) {
   check("PCIe info says Not measured", app.diagram.unitInfo("pcie", null).scope === "Not measured");
   check("Details IC tile shows Not measured when absent", byId("obs-t-ic").querySelector(".value").textContent === "Not measured" && byId("obs-ic-badge").hidden === true);
   check("Details PCIe tile shows Not measured when absent", byId("obs-t-pcie").querySelector(".value").textContent === "Not measured" && byId("obs-pcie-badge").hidden === true);
+  check("Enable button shown when counter service is absent",
+    !byId("obs-counters-bar").hidden &&
+    !byId("obs-counters-enable-btn").hidden &&
+    !byId("obs-counters-enable-btn").disabled &&
+    byId("obs-counters-enable-btn").textContent === "Enable Infinity Cache & PCIe"
+  );
   check("dark theme note mentions brightness", app.diagram.getNoteLast().includes("Brightness is busy share, not heat."));
+
+  // 1a. Enable flow: starting -> second click ignored -> running -> cancelled -> denied
+  const enableCallsBefore = calls.filter((c) => c.cmd === "counters_enable").length;
+  await app.enableCounters();
+  check("counters_enable command invoked on button action", calls.filter((c) => c.cmd === "counters_enable").length === enableCallsBefore + 1);
+  check("starting state hides button and shows Waiting for password",
+    !byId("obs-counters-bar").hidden &&
+    byId("obs-counters-enable-btn").hidden &&
+    byId("obs-counters-status").textContent === "Waiting for password…"
+  );
+  // Second click while starting does nothing.
+  await app.enableCounters();
+  check("second click while starting does not re-invoke counters_enable", calls.filter((c) => c.cmd === "counters_enable").length === enableCallsBefore + 1);
+
+  nextLiveReply = {
+    ...nextLiveReply,
+    server_time: now + 20,
+    counters: null,
+    counters_status: { state: "starting", message: null },
+  };
+  await app.pollOnce();
+  check("observer_live starting status keeps Waiting for password",
+    !byId("obs-counters-bar").hidden &&
+    byId("obs-counters-enable-btn").hidden &&
+    byId("obs-counters-status").textContent === "Waiting for password…"
+  );
+
+  // Cancelled (exit 126) shows short message and the button again while app keeps working.
+  nextLiveReply = {
+    ...nextLiveReply,
+    server_time: now + 30,
+    counters: null,
+    counters_status: { state: "cancelled", message: "Password prompt cancelled." },
+  };
+  await app.pollOnce();
+  check("cancelled state shows short message and button again",
+    !byId("obs-counters-bar").hidden &&
+    !byId("obs-counters-enable-btn").hidden &&
+    !byId("obs-counters-enable-btn").disabled &&
+    byId("obs-counters-status").textContent.includes("cancelled") &&
+    byId("obs-t-ic").querySelector(".value").textContent === "Not measured"
+  );
+
+  // Denied (exit 127) shows short message and the button again.
+  nextLiveReply = {
+    ...nextLiveReply,
+    server_time: now + 40,
+    counters: null,
+    counters_status: { state: "denied", message: "Authentication failed or not authorised." },
+  };
+  await app.pollOnce();
+  check("denied state shows short message and button again",
+    !byId("obs-counters-bar").hidden &&
+    !byId("obs-counters-enable-btn").hidden &&
+    !byId("obs-counters-enable-btn").disabled &&
+    byId("obs-counters-status").textContent.includes("Authentication failed")
+  );
 
   // 1b. Root counter service active: Infinity Cache (ESTIMATE) + PCIe (measured shader traffic)
   const busyFrameWithCounters = makeBusyFrame(2, now + 50);
@@ -487,6 +551,7 @@ function makeIdleFrame(seq, t) {
     ...nextLiveReply,
     server_time: now + 50,
     frames: [busyFrameWithCounters],
+    counters_status: { state: "running", message: null },
     counters: {
       state: "counting",
       slot: "0000:03:00.0",
@@ -512,6 +577,10 @@ function makeIdleFrame(seq, t) {
     },
   };
   await app.pollOnce();
+  check("running state hides enable bar and button", byId("obs-counters-bar").hidden && byId("obs-counters-enable-btn").hidden);
+  const callsWhileRunning = calls.filter((c) => c.cmd === "counters_enable").length;
+  await app.enableCounters();
+  check("clicking enable while running does nothing", calls.filter((c) => c.cmd === "counters_enable").length === callsWhileRunning);
   check("Infinity Cache lit as estimate block", mallEl.classList.contains("u") && mallEl.classList.contains("est-block") && !mallEl.classList.contains("nm"));
   check("Infinity Cache fill uses ramp colour", !!mallEl.style.fill && mallEl.style.fill.startsWith("rgb("));
   const icInfo = app.diagram.unitInfo("mall", null);
@@ -572,18 +641,20 @@ function makeIdleFrame(seq, t) {
   check("IC < 5 GB/s tooltip says Too little traffic", app.diagram.unitInfo("mall", null).val.includes("Too little traffic"));
   check("Details IC tile says Too little traffic", byId("obs-t-ic").querySelector(".value").textContent === "Too little traffic");
 
-  // 1d. Counter service absent again: both revert to Not measured hatch
+  // 1d. Counter service absent again: both revert to Not measured hatch and button returns
   nextLiveReply = {
     ...nextLiveReply,
     server_time: now + 90,
     frames: [makeBusyFrame(4, now + 90)],
     counters: null,
+    counters_status: { state: "absent", message: null },
   };
   await app.pollOnce();
   check("IC reverts to unmeasured hatch when service absent", mallEl.classList.contains("nm"));
   check("PCIe reverts to unmeasured hatch when service absent", pcieEl.classList.contains("nm"));
   check("PCIe slot line reverts to traffic not measured", pcieSlotLine.textContent.includes("traffic not measured") && pcieSubLine.textContent === "");
   check("Details tiles revert to Not measured", byId("obs-t-ic").querySelector(".value").textContent === "Not measured" && byId("obs-t-pcie").querySelector(".value").textContent === "Not measured");
+  check("Enable button returns when service stops", !byId("obs-counters-bar").hidden && !byId("obs-counters-enable-btn").hidden);
 
   // Observer tiles, bars, sparklines, SE grid, programs table
   check("core tile shows 2980 MHz", byId("obs-t-core").querySelector(".value").textContent === "2980");

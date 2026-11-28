@@ -19,6 +19,7 @@ use observer_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::counters::{CountersClient, CountersPayload, resolve_socket_path};
+use crate::counters_enable::{CountersEnableManager, CountersEnableStatus};
 use crate::shell::is_window_viewing;
 
 /// Minimum interval between `/proc/<pid>/fdinfo` program scans during 10 Hz live polling.
@@ -147,7 +148,8 @@ pub enum ObserverLiveReply {
         live: Box<LiveResponse>,
         programs: Vec<GpuProcess>,
         programs_error: Option<String>,
-        counters: Option<CountersPayload>,
+        counters: Option<Box<CountersPayload>>,
+        counters_status: CountersEnableStatus,
     },
 }
 
@@ -178,12 +180,14 @@ struct ProgramsCache {
 pub struct AppState {
     observer: Arc<GpuObserver>,
     counters: Arc<CountersClient>,
+    counters_enable: Arc<CountersEnableManager>,
     probe: Arc<dyn CardProbe>,
     proc_root: PathBuf,
     log_dir: Option<PathBuf>,
     clock: Arc<dyn ObserverClock>,
     programs_cache: Arc<Mutex<ProgramsCache>>,
     last_telemetry: Mutex<Option<BoardTelemetry>>,
+    last_slot: Mutex<Option<String>>,
     title_recording: AtomicBool,
 }
 
@@ -216,10 +220,17 @@ impl AppState {
             .ok_or_else(|| io::Error::other("could not resolve XDG_STATE_HOME or HOME"))?;
         let observer = Arc::new(GpuObserver::spawn(log_dir.clone())?);
         let clock: Arc<dyn ObserverClock> = Arc::new(SystemObserverClock);
-        let counters = Arc::new(CountersClient::spawn(resolve_socket_path(), clock.clone())?);
-        let state = Self::with_components_and_counters(
+        let socket_path = resolve_socket_path();
+        let counters = Arc::new(CountersClient::spawn(socket_path.clone(), clock.clone())?);
+        let counters_enable = Arc::new(CountersEnableManager::new_system(
+            socket_path,
+            Arc::clone(&counters),
+            Some(log_dir.as_path()),
+        ));
+        let state = Self::with_components_and_counters_enable(
             observer,
             counters,
+            counters_enable,
             Arc::new(SysfsCardProbe::system()),
             PathBuf::from("/proc"),
             Some(log_dir),
@@ -243,9 +254,36 @@ impl AppState {
     }
 
     /// Creates state with injected observer and counter client backends.
+    #[cfg(test)]
     pub fn with_components_and_counters(
         observer: Arc<GpuObserver>,
         counters: Arc<CountersClient>,
+        probe: Arc<dyn CardProbe>,
+        proc_root: PathBuf,
+        log_dir: Option<PathBuf>,
+        clock: Arc<dyn ObserverClock>,
+    ) -> Self {
+        let counters_enable = Arc::new(CountersEnableManager::new_system(
+            PathBuf::from("/nonexistent/gpu-counters-test.sock"),
+            Arc::clone(&counters),
+            log_dir.as_deref(),
+        ));
+        Self::with_components_and_counters_enable(
+            observer,
+            counters,
+            counters_enable,
+            probe,
+            proc_root,
+            log_dir,
+            clock,
+        )
+    }
+
+    /// Creates state with injected observer, counter client, and enable launcher backends.
+    pub fn with_components_and_counters_enable(
+        observer: Arc<GpuObserver>,
+        counters: Arc<CountersClient>,
+        counters_enable: Arc<CountersEnableManager>,
         probe: Arc<dyn CardProbe>,
         proc_root: PathBuf,
         log_dir: Option<PathBuf>,
@@ -258,12 +296,14 @@ impl AppState {
         AppState {
             observer,
             counters,
+            counters_enable,
             probe,
             proc_root,
             log_dir,
             clock,
             programs_cache: Arc::new(Mutex::new(ProgramsCache::default())),
             last_telemetry: Mutex::new(None),
+            last_slot: Mutex::new(None),
             title_recording: AtomicBool::new(false),
         }
     }
@@ -291,6 +331,9 @@ impl AppState {
         // Scan first: get_live wakes the worker, which must not act on an old activity signal.
         let (programs, programs_error) = self.cached_programs();
         let live = self.observer.get_live(None, after, true);
+        if let Some(ref slot) = live.slot {
+            *self.last_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot.clone());
+        }
         let latest_tel = {
             let mut cached = self
                 .last_telemetry
@@ -303,14 +346,28 @@ impl AppState {
         };
         let counters = self
             .counters
-            .snapshot(live.slot.as_deref(), latest_tel.as_ref());
+            .snapshot(live.slot.as_deref(), latest_tel.as_ref())
+            .map(Box::new);
+        let counters_status = self.counters_enable.status();
         ObserverLiveReply::Live {
             paused: false,
             live: Box::new(live),
             programs,
             programs_error,
             counters,
+            counters_status,
         }
+    }
+
+    /// Handles `counters_enable()` using the observer's own detected card slot (never page input).
+    pub fn counters_enable(&self) -> CountersEnableStatus {
+        let slot = self
+            .last_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.probe.probe().slot);
+        self.counters_enable.enable(slot.as_deref())
     }
 
     /// Handles `observer_mode(mode)`.
@@ -911,6 +968,123 @@ mod tests {
         );
         assert_eq!(cols[CSV_COLUMNS.len() - 2], "15.00");
         assert_eq!(cols[CSV_COLUMNS.len() - 1], "5.00");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counters_enable_uses_detected_slot_and_reports_via_observer_live() {
+        use crate::counters_enable::{
+            ChildPoll, CountersEnableState, PkexecLaunchSpec, ProcessSpawner, SpawnedChild,
+            build_pkexec_launch_spec,
+        };
+
+        struct StubChild {
+            code: Option<i32>,
+        }
+        impl SpawnedChild for StubChild {
+            fn try_poll(&mut self) -> io::Result<ChildPoll> {
+                Ok(ChildPoll::Exited(self.code))
+            }
+            fn wait_for_exit(&mut self) {}
+        }
+
+        struct RecordingSpawner {
+            specs: Arc<Mutex<Vec<PkexecLaunchSpec>>>,
+            code: Option<i32>,
+        }
+        impl ProcessSpawner for RecordingSpawner {
+            fn spawn(
+                &self,
+                spec: &PkexecLaunchSpec,
+                _log_path: Option<&std::path::Path>,
+            ) -> io::Result<Box<dyn SpawnedChild>> {
+                self.specs.lock().unwrap().push(spec.clone());
+                Ok(Box::new(StubChild { code: self.code }))
+            }
+        }
+
+        let root = scratch_dir("enable-cmd");
+        let log_dir = root.join("logs");
+        let proc_dir = root.join("proc");
+        fs::create_dir_all(&proc_dir).unwrap();
+        let clock = TestClock::new(1_700_000_000_000);
+        let (sysfs, _busy) = FakeSysfs::new(40);
+        let (mmr, _counters_mmr) = FakeMmr::new();
+        let logger = CsvLogger::with_caps_and_clock(
+            log_dir.clone(),
+            10 * 1024 * 1024,
+            50 * 1024 * 1024,
+            Box::new(fixed_offset(0)),
+        );
+        let observer = Arc::new(
+            GpuObserver::spawn_with_backends(
+                Box::new(sysfs),
+                Box::new(mmr),
+                clock.clone(),
+                logger,
+                10,
+            )
+            .unwrap(),
+        );
+        let specs = Arc::new(Mutex::new(Vec::new()));
+        let spawner = Arc::new(RecordingSpawner {
+            specs: Arc::clone(&specs),
+            code: Some(126),
+        });
+        let counters = Arc::new(CountersClient::detached(clock.clone()));
+        let enable_mgr = Arc::new(CountersEnableManager::with_test_hooks(
+            root.join("missing.sock"),
+            spawner,
+            Arc::new(|| false),
+            Arc::new(|| false),
+            None,
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+        ));
+        let state = AppState::with_components_and_counters_enable(
+            observer,
+            counters,
+            enable_mgr,
+            Arc::new(StaticProbe),
+            proc_dir,
+            Some(log_dir),
+            clock,
+        );
+
+        let initial = state.observer_live(None, true, false);
+        match initial {
+            ObserverLiveReply::Live {
+                counters_status, ..
+            } => assert_eq!(counters_status.state, CountersEnableState::Absent),
+            ObserverLiveReply::Paused { .. } => panic!("expected live reply"),
+        }
+
+        let started = state.counters_enable();
+        assert_eq!(started.state, CountersEnableState::Starting);
+
+        // Wait for watcher to report cancelled (126) through observer_live.
+        let mut saw_cancelled = false;
+        for _ in 0..80 {
+            if let ObserverLiveReply::Live {
+                counters_status, ..
+            } = state.observer_live(None, true, false)
+                && counters_status.state == CountersEnableState::Cancelled
+            {
+                saw_cancelled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_cancelled,
+            "observer_live should report cancelled on 126"
+        );
+
+        let recorded = specs.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], build_pkexec_launch_spec(TEST_SLOT).unwrap());
+
+        state.shutdown();
         let _ = fs::remove_dir_all(&root);
     }
 }

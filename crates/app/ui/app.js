@@ -1,8 +1,8 @@
 "use strict";
 
 /* Main controller for the GPU Observer desktop page.
-   Talks exclusively to the four Tauri commands (or a test-injected invoke stub):
-   observer_live, observer_mode, observer_log, app_info. */
+   Talks exclusively to the five Tauri commands (or a test-injected invoke stub):
+   observer_live, observer_mode, observer_log, app_info, counters_enable. */
 (function initApp(global) {
   const POLL_MS = 100;
   const PAUSED_POLL_MS = 500;
@@ -42,6 +42,7 @@
     let pollReq = 0;
     let reducedStep = 0;
     let busy = false;
+    let countersPending = false;
 
     // Theme: system (default) | light | dark
     const themeMq = typeof global.matchMedia === "function"
@@ -299,7 +300,43 @@
       }
     }
 
+    async function enableCounters() {
+      if (!invokeFn || countersPending) return null;
+      const cur = panels.getData();
+      const hasLiveCounters = !!(cur && cur.counters && cur.counters.state !== "stopped");
+      const curStatus = panels.getCountersStatus();
+      if (hasLiveCounters || (curStatus && (curStatus.state === "starting" || curStatus.state === "running"))) {
+        return curStatus;
+      }
+
+      countersPending = true;
+      pollReq += 1;
+      panels.setCountersStatus({ state: "starting", message: null });
+      renderAll(true);
+      try {
+        const status = await invokeFn("counters_enable", {});
+        if (status && typeof status === "object" && typeof status.state === "string") {
+          panels.setCountersStatus(status);
+        }
+        return status;
+      } catch (err) {
+        const failed = {
+          state: "failed",
+          message: err && err.message ? err.message : String(err),
+        };
+        panels.setCountersStatus(failed);
+        return failed;
+      } finally {
+        countersPending = false;
+        renderAll(true);
+      }
+    }
+
     // Wire UI controls
+    const countersEnableBtn = document.getElementById("obs-counters-enable-btn");
+    if (countersEnableBtn && typeof countersEnableBtn.addEventListener === "function") {
+      countersEnableBtn.addEventListener("click", () => enableCounters());
+    }
     const modeSeg = document.getElementById("obs-mode-seg");
     if (modeSeg && typeof modeSeg.addEventListener === "function") {
       modeSeg.addEventListener("click", (e) => {
@@ -371,6 +408,7 @@
       isPolling: () => polling,
       setMode,
       toggleLog,
+      enableCounters,
       applyTheme,
       getEffectiveTheme: effectiveTheme,
       getThemeChoice: () => themeChoice,

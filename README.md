@@ -49,10 +49,11 @@ For unattended benchmarks and scripts, `gpu-observer-record` runs the same core 
 - `crates/app`: the Tauri window. `ui/` is plain HTML, CSS and JavaScript with no bundler and no network requests.
 - `crates/recorder`: the headless `gpu-observer-record` CLI over `observer-core`.
 - `crates/counters`: optional root-only `gpu-counters` helper for GFX12 (`GC 12.0.1`) hardware counters via
-  `amdgpu_regs2` debugfs. `sudo ./target/release/gpu-counters serve --slot 0000:03:00.0` streams time-multiplexed
-  L2->fabric and shader-side PCIe byte counts over `/run/gpu-counters/gpu-counters.sock` (mode `0660`, group from
-  `--group` or `SUDO_GID`), sleeps with GFXOFF released while no client is connected, enforces a 15-minute idle TTL,
-  a 500 ms register watchdog, profiler conflict detection (exit 3), and restores all registers on every exit. Connect
-  with `./target/release/gpu-counters watch` or `socat - UNIX-CONNECT:/run/gpu-counters/gpu-counters.sock`.
+  `amdgpu_regs2` debugfs. `sudo ./target/release/gpu-counters serve --slot 0000:03:00.0` (or the app's "Enable
+  Infinity Cache & PCIe" button via `pkexec /usr/local/libexec/gpu-counters`) streams time-multiplexed L2->fabric and
+  shader-side PCIe byte counts over `/run/gpu-counters/gpu-counters.sock` (mode `0660`, group from `--group`,
+  `SUDO_GID`, or `PKEXEC_UID`'s primary group), sleeps with GFXOFF released while no client is connected, enforces a
+  15-minute idle TTL, a 500 ms register watchdog, profiler conflict detection (exit 3), and restores all registers on
+  every exit. Connect with `./target/release/gpu-counters watch` or `socat - UNIX-CONNECT:/run/gpu-counters/gpu-counters.sock`.
 
 Licence: MIT (see [LICENSE](LICENSE)).

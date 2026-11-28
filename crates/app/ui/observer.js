@@ -135,6 +135,65 @@
   }
 
   const IC_CAVEATS_TEXT = "Estimate only — busy share is not bytes; display, copy engines and video also use memory; compression and write-backs can skew the ratio.";
+  const COUNTERS_ENABLE_LABEL = "Enable Infinity Cache & PCIe";
+
+  function renderCounterEnableBar(counters, countersStatus, supported) {
+    const bar = document.getElementById("obs-counters-bar");
+    const btn = document.getElementById("obs-counters-enable-btn");
+    const statusEl = document.getElementById("obs-counters-status");
+    if (!bar || !btn || !statusEl) return;
+
+    if (!supported) {
+      bar.hidden = true;
+      btn.hidden = true;
+      btn.disabled = true;
+      statusEl.textContent = "";
+      statusEl.className = "counters-status";
+      return;
+    }
+
+    const hasLiveSocket = !!(counters && typeof counters === "object" && counters.state !== "stopped");
+    const st = countersStatus && typeof countersStatus === "object" && typeof countersStatus.state === "string"
+      ? countersStatus.state
+      : "absent";
+    const msg = countersStatus && typeof countersStatus.message === "string" ? countersStatus.message : "";
+
+    if (hasLiveSocket || st === "running") {
+      bar.hidden = true;
+      btn.hidden = true;
+      btn.disabled = true;
+      statusEl.textContent = "";
+      statusEl.className = "counters-status";
+      return;
+    }
+
+    bar.hidden = false;
+    btn.textContent = COUNTERS_ENABLE_LABEL;
+
+    if (st === "starting") {
+      btn.hidden = true;
+      btn.disabled = true;
+      statusEl.textContent = "Waiting for password…";
+      statusEl.className = "counters-status";
+      return;
+    }
+
+    btn.hidden = false;
+    btn.disabled = false;
+    if (st === "cancelled") {
+      statusEl.textContent = msg || "Password prompt cancelled.";
+      statusEl.className = "counters-status is-warn";
+    } else if (st === "denied") {
+      statusEl.textContent = msg || "Authentication failed or not authorised.";
+      statusEl.className = "counters-status is-bad";
+    } else if (st === "failed") {
+      statusEl.textContent = msg || "Could not start the counter service.";
+      statusEl.className = "counters-status is-bad";
+    } else {
+      statusEl.textContent = "Asks for your password once; stops 15 minutes after you close the app.";
+      statusEl.className = "counters-status";
+    }
+  }
 
   function renderCounterTiles(counters) {
     const icBox = document.getElementById("obs-t-ic");
@@ -269,6 +328,7 @@
     let obsError = "";
     let obsBusy = false;
     let obsPaused = false;
+    let obsCountersStatus = null;
     let programsOpen = false;
     let lastPrograms = [];
 
@@ -279,6 +339,7 @@
       obsSlot = null;
       obsError = "";
       obsPaused = false;
+      obsCountersStatus = null;
       lastPrograms = [];
     }
 
@@ -441,6 +502,9 @@
       }
       if (data.slot) obsSlot = data.slot;
       obsData = data;
+      obsCountersStatus = data.counters_status && typeof data.counters_status === "object"
+        ? data.counters_status
+        : null;
       obsError = "";
       if (Array.isArray(data.programs)) lastPrograms = data.programs;
       for (const frame of data.frames) {
@@ -751,6 +815,11 @@
       }
 
       renderCounterTiles(data ? data.counters : null);
+      renderCounterEnableBar(
+        data ? data.counters : null,
+        obsCountersStatus,
+        mmrState !== "unsupported" && (!data || data.mmr_supported !== false)
+      );
 
       const unitsMeta = document.getElementById("obs-units-meta");
       if (unitsMeta) {
@@ -813,6 +882,8 @@
       setError(msg) { obsError = msg || ""; },
       setBusy(b) { obsBusy = !!b; },
       setPaused(p) { obsPaused = !!p; },
+      setCountersStatus(st) { obsCountersStatus = st && typeof st === "object" ? st : null; },
+      getCountersStatus: () => obsCountersStatus,
       toggleProgramsOpen() { programsOpen = !programsOpen; renderPrograms(lastPrograms); },
       getData: () => obsData,
       getFrames: () => obsFrames,

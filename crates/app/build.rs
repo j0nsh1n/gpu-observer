@@ -5,6 +5,7 @@ fn main() {
             "observer_mode",
             "observer_log",
             "app_info",
+            "counters_enable",
         ]),
     ))
     .expect("failed to run tauri-build");
