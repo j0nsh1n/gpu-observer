@@ -1,0 +1,11 @@
+[package]
+name = "gpu-observer-record"
+description = "Headless CLI recorder over observer-core for unattended GPU measurements."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+observer-core = { path = "../observer-core" }

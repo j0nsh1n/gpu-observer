@@ -25,10 +25,28 @@ cargo build --release --locked
 Checks: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and
 `node tests/page_fixture.js` (Node, no packages) for the page.
 
+## Headless recorder (`gpu-observer-record`)
+
+For unattended benchmarks and scripts, `gpu-observer-record` runs the same core without a window and writes the same
+107-column CSV directly to a chosen file:
+
+```sh
+./target/release/gpu-observer-record --out run.csv [--duration SECONDS] [--mode auto|force-on] [--slot PCI] [--pid-file FILE]
+```
+
+- Prints `RECORDING file=... slot=... mode=...` on start and `STOPPED rows=... bytes=... reason=...` on stop, then
+  exits `0` on `--duration` expiry, `SIGINT`, or `SIGTERM`.
+- Holds the same `$XDG_RUNTIME_DIR/gpu-observer.lock` presence lock as the desktop app so the home-server dashboard
+  pauses; exits `3` if the app or another recorder already holds it.
+- Refuses to overwrite an existing `--out` file (non-zero exit).
+- Measurement note: register sampling reads MMR registers every 2 ms and keeps the card out of GFXOFF while the GPU is
+  busy (or continuously with `--mode force-on`). That adds a small measurement load that test reports should mention.
+
 ## Layout
 
 - `crates/observer-core`: the reader (render-node register reads, `gpu_metrics` decoding, per-process GPU usage) and
   the sampler, gate and CSV logger. No GUI code.
 - `crates/app`: the Tauri window. `ui/` is plain HTML, CSS and JavaScript with no bundler and no network requests.
+- `crates/recorder`: the headless `gpu-observer-record` CLI over `observer-core`.
 
 Licence: MIT (see [LICENSE](LICENSE)).
