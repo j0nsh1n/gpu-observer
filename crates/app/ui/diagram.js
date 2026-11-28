@@ -156,14 +156,28 @@
       Number.isFinite(p.resident_bytes) ? p.resident_bytes / (1024 * 1024 * 1024) : 0,
     ]);
 
+    const counters = liveData && liveData.counters && typeof liveData.counters === "object"
+      ? liveData.counters
+      : null;
+    const isCounting = !!(counters && counters.state === "counting");
+    const ic = isCounting && counters.ic_estimate && typeof counters.ic_estimate === "object"
+      ? counters.ic_estimate
+      : null;
+    const pcieRx = isCounting && Number.isFinite(counters.pcie_shader_rd_gbps)
+      ? counters.pcie_shader_rd_gbps
+      : null;
+    const pcieTx = isCounting && Number.isFinite(counters.pcie_shader_wr_gbps)
+      ? counters.pcie_shader_wr_gbps
+      : null;
+
     return {
       live: mmrActive,
       mmrState: frame ? frame.mmr_state : null,
       mode: (liveData && liveData.mode) || "auto",
-      // Reserved null fields for the future 2D root counter helper (Infinity Cache & PCIe traffic).
-      ic: null,
-      pcie_rx: null,
-      pcie_tx: null,
+      counters,
+      ic,
+      pcie_rx: pcieRx,
+      pcie_tx: pcieTx,
       top,
       se,
       st: {
@@ -185,6 +199,8 @@
         vramTotal: vramTotalGiB,
         throttle: Array.isArray(tel.throttle_names) ? tel.throttle_names : [],
         pcie: pcieText,
+        pcieWidth: Number.isFinite(tel.pcie_width) ? tel.pcie_width : null,
+        pcieSpeedGts: Number.isFinite(tel.pcie_speed_gts) ? tel.pcie_speed_gts : null,
       },
       progs,
     };
@@ -419,6 +435,8 @@
     let unitsDict = makeUnitDict(cfg.derived);
     let L = {};
     let cells = [];
+    let mallCells = [];
+    let pcieCell = null;
     let glows = [];
     let traces = [];
     let R = {};
@@ -442,7 +460,23 @@
       }
     }
 
+    function pcieBusyPct(s) {
+      if (s.pcie_rx == null || s.pcie_tx == null) return null;
+      const total = Math.max(0, s.pcie_rx) + Math.max(0, s.pcie_tx);
+      const width = s.st && Number.isFinite(s.st.pcieWidth) && s.st.pcieWidth > 0 ? s.st.pcieWidth : cfg.chip.pcieLanes;
+      const gts = s.st && Number.isFinite(s.st.pcieSpeedGts) && s.st.pcieSpeedGts > 0 ? s.st.pcieSpeedGts : 32.0;
+      // Approximate unidirectional payload ceiling (~0.12 GB/s per GT/s per lane); floor at 1 GB/s.
+      const ceiling = Math.max(1, width * gts * 0.12);
+      return Math.max(0, Math.min(100, (total / ceiling) * 100));
+    }
+
     function valueOf(s, k, n) {
+      if (k === "mall") {
+        return s.ic && s.ic.status === "estimate" && Number.isFinite(s.ic.hit_est_pct)
+          ? s.ic.hit_est_pct
+          : null;
+      }
+      if (k === "pcie") return pcieBusyPct(s);
       if (k === "cu") return s.se[n] ? s.se[n].spi : null;
       if (k === "gddr" || k === "mc") return s.top.umc;
       if (n == null) return s.top[k];
@@ -450,21 +484,94 @@
     }
 
     const pctText = (v) => (v == null ? "–" : Math.round(v) + " %");
+    const fmtGbps = (v) => (Number.isFinite(v) ? (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) : "N/A");
+    const IC_CAVEATS = "Caveats: UMC busy share is not bytes; display, copy engines and video also use memory; compression can inflate logical bytes; write-backs arrive later.";
 
     function unitInfo(s, k, n) {
       const CHIP = cfg.chip;
       const DERIVED = cfg.derived;
       if (k === "mall") {
+        const name = `Infinity Cache (${DERIVED.mallSizeMB} MB, ${CHIP.infinityCacheSections} sections)`;
+        if (s.ic) {
+          const l2Out = fmtGbps(s.ic.l2_out_gbps);
+          const l2Rd = fmtGbps(s.ic.l2_rd_gbps);
+          const l2Wr = fmtGbps(s.ic.l2_wr_gbps);
+          const dramEst = Number.isFinite(s.ic.dram_est_gbps) ? `${fmtGbps(s.ic.dram_est_gbps)} GB/s` : "N/A";
+          const lbTxt = Number.isFinite(s.ic.lower_bound_pct) ? `${s.ic.lower_bound_pct.toFixed(1)} %` : "N/A";
+          if (s.ic.status === "estimate" && Number.isFinite(s.ic.hit_est_pct)) {
+            return {
+              name,
+              val: `~${s.ic.hit_est_pct.toFixed(1)} % hit share (≥ ${lbTxt} lower bound)`,
+              scope: "ESTIMATE",
+              note: `L2→fabric ${l2Out} GB/s (RD ${l2Rd}, WR ${l2Wr}) vs DRAM est ${dramEst}. Always an ESTIMATE, never a measured hit rate. ${IC_CAVEATS}`,
+            };
+          }
+          if (s.ic.status === "too_little_traffic") {
+            return {
+              name,
+              val: "Too little traffic (< 5 GB/s)",
+              scope: "ESTIMATE",
+              note: `L2→fabric ${l2Out} GB/s (RD ${l2Rd}, WR ${l2Wr}), DRAM est ${dramEst}, lower bound ${lbTxt}. Too little L2 traffic to estimate hit share. ${IC_CAVEATS}`,
+            };
+          }
+          return {
+            name,
+            val: "Waiting for UMC/UCLK telemetry",
+            scope: "ESTIMATE",
+            note: `L2→fabric ${l2Out} GB/s (RD ${l2Rd}, WR ${l2Wr}); gpu_metrics UMC/UCLK unavailable. ${IC_CAVEATS}`,
+          };
+        }
+        if (s.counters && s.counters.state === "conflict") {
+          return {
+            name,
+            val: "Counter conflict",
+            scope: "Not measured",
+            note: `Root counter service paused due to conflict${s.counters.note ? `: ${s.counters.note}` : ""}.`,
+          };
+        }
+        if (s.counters && s.counters.state === "starting") {
+          return {
+            name,
+            val: "Starting…",
+            scope: "Not measured",
+            note: "Root counter service is starting; waiting for first L2 fabric window.",
+          };
+        }
         return {
-          name: `Infinity Cache (${DERIVED.mallSizeMB} MB, ${CHIP.infinityCacheSections} sections)`,
+          name,
           val: "No activity counter",
           scope: "Not measured",
-          note: "Drawn for orientation. Infinity Cache traffic is not measured yet.",
+          note: "Drawn for orientation. Infinity Cache traffic is not measured (root counter service not running).",
         };
       }
       if (k === "pcie") {
+        const name = `PCIe ${CHIP.pcieGen}.0 x${CHIP.pcieLanes} link`;
+        if (s.pcie_rx != null && s.pcie_tx != null) {
+          return {
+            name,
+            val: `RD ${fmtGbps(s.pcie_rx)} GB/s · WR ${fmtGbps(s.pcie_tx)} GB/s`,
+            scope: "Shader traffic only",
+            note: `Card supports PCIe ${CHIP.pcieGen}.0 x${CHIP.pcieLanes}; currently negotiated at ${s.st.pcie}. Shader traffic only (copy engines not included): counts GPU shader reads from (RD) and writes to (WR) host memory via GC_EA_SE; SDMA copy engines and CPU BAR transfers are not counted.`,
+          };
+        }
+        if (s.counters && s.counters.state === "conflict") {
+          return {
+            name,
+            val: "Counter conflict",
+            scope: "Not measured",
+            note: `Root counter service paused due to conflict${s.counters.note ? `: ${s.counters.note}` : ""}.`,
+          };
+        }
+        if (s.counters && s.counters.state === "starting") {
+          return {
+            name,
+            val: "Starting…",
+            scope: "Not measured",
+            note: "Root counter service is starting; waiting for first PCIe shader window.",
+          };
+        }
         return {
-          name: `PCIe ${CHIP.pcieGen}.0 x${CHIP.pcieLanes} link`,
+          name,
           val: "No traffic counter",
           scope: "Not measured",
           note: `Card supports PCIe ${CHIP.pcieGen}.0 x${CHIP.pcieLanes}; currently negotiated at ${s.st.pcie}. Link traffic is not measured.`,
@@ -639,6 +746,8 @@
       const txt = (x, y, s, a, p) => E("text", { x, y, ...a }, p || L.labels, s);
 
       cells = [];
+      mallCells = [];
+      pcieCell = null;
       glows = [];
       traces = [];
       R = {};
@@ -677,12 +786,6 @@
           midEl, hotEl, lightHaloMidEl, lightHaloHotEl, k, n,
           lastMid: -1, lastHot: -1, lastHaloMid: -1, lastHaloHot: -1,
         });
-      }
-
-      function unmeasured(x, y, w, h, k, l1, l2) {
-        E("rect", { x, y, width: w, height: h, rx: 2, class: "nm", "data-k": k, tabindex: 0 }, L.blocks);
-        txt(x + w / 2, y + h / 2 - (l2 ? 2 : -3.8), l1, { class: "ul nmL in-lbl", "text-anchor": "middle" });
-        if (l2) txt(x + w / 2, y + h / 2 + 11.5, l2, { class: "ul ul2 nmL in-lbl", "text-anchor": "middle" });
       }
 
       const DX = 436, DY = 96, DW = 728, DH = 566;
@@ -811,7 +914,7 @@
         }
       }
 
-      // Outer edges: memory controllers + Infinity Cache (hatched, not measured)
+      // Outer edges: memory controllers + Infinity Cache (hatched when service absent; lit by estimate when active)
       {
         const mcPerSide = Math.ceil(CHIP.memoryControllers / 2);
         const icPerSide = Math.ceil(CHIP.infinityCacheSections / 2);
@@ -825,16 +928,33 @@
           }
           for (let i = 0; i < icPerSide && side * icPerSide + i < CHIP.infinityCacheSections; i++) {
             const y = i === 0 ? DY + 120 : DY + 282;
-            unmeasured(x, y, 70, 110, "mall", "Infinity", "Cache");
+            const el = E("rect", { x, y, width: 70, height: 110, rx: 2, class: "nm", "data-k": "mall", tabindex: 0 }, L.blocks);
+            addGlow(x, y, 70, 110, "mall", null);
+            const tag = txt(x + 35, y + 16, "", { class: "ul est-tag in-lbl", "text-anchor": "middle" });
+            const l1 = txt(x + 35, y + 53, "Infinity", { class: "ul nmL in-lbl", "text-anchor": "middle" });
+            const l2 = txt(x + 35, y + 66.5, "Cache", { class: "ul ul2 nmL in-lbl", "text-anchor": "middle" });
+            const val = txt(x + 35, y + 84, "", { class: "ul in-lbl", "text-anchor": "middle" });
+            const lb = txt(x + 35, y + 98, "", { class: "ul ul2 in-lbl", "text-anchor": "middle" });
+            mallCells.push({ el, tag, l1, l2, val, lb, baseY: y });
           }
         }
       }
 
-      // Bottom strip: PCIe (hatched, not measured), command processors, copy and video engines
+      // Bottom strip: PCIe (hatched when service absent; shader traffic when active), command processors, copy and video engines
       {
         const y = DY + 506;
         let x = DX + 16;
-        unmeasured(x, y, 80, 44, "pcie", `PCIe ${CHIP.pcieGen}.0`, `x${CHIP.pcieLanes} link`);
+        const pcieRect = E("rect", { x, y, width: 80, height: 44, rx: 2, class: "nm", "data-k": "pcie", tabindex: 0 }, L.blocks);
+        addGlow(x, y, 80, 44, "pcie", null);
+        const pcieL1 = txt(x + 40, y + 20, `PCIe ${CHIP.pcieGen}.0`, { class: "ul nmL in-lbl", "text-anchor": "middle" });
+        const pcieL2 = txt(x + 40, y + 33.5, `x${CHIP.pcieLanes} link`, { class: "ul ul2 nmL in-lbl", "text-anchor": "middle" });
+        pcieCell = {
+          el: pcieRect,
+          l1: pcieL1,
+          l2: pcieL2,
+          defaultL1: `PCIe ${CHIP.pcieGen}.0`,
+          defaultL2: `x${CHIP.pcieLanes} link`,
+        };
         x += 86;
         for (const [k, w, l1, l2] of [
           ["cpf", 52, "CPF", "fetch"],
@@ -959,6 +1079,7 @@
         }, L.board);
       }
       R.pcie = txt(800, 846, "", { class: "t pcie-line", "text-anchor": "middle" });
+      R.pcieSub = txt(800, 855, "", { class: "t2 pcie-sub", "text-anchor": "middle" });
       E("rect", { x: 1080, y: 742, width: 292, height: 10, rx: 2, fill: "url(#rampG)", class: "ramp-bar" }, L.board);
       txt(1080, 768, "idle", { class: "t2" });
       txt(1226, 768, "share of time busy", { class: "t2", "text-anchor": "middle" });
@@ -1049,6 +1170,79 @@
           for (let j = 0; j < c.lab.length; j++) c.lab[j].style.fill = ink;
         }
       }
+
+      // Dynamic Infinity Cache blocks (ESTIMATE when counter service streams L2->fabric, else unmeasured hatch).
+      for (let i = 0; i < mallCells.length; i++) {
+        const m = mallCells[i];
+        if (!s.ic) {
+          m.el.setAttribute("class", "nm");
+          m.el.style.fill = "";
+          m.tag.textContent = "";
+          m.l1.setAttribute("y", m.baseY + 53);
+          m.l2.setAttribute("y", m.baseY + 66.5);
+          m.l1.setAttribute("class", "ul nmL in-lbl");
+          m.l2.setAttribute("class", "ul ul2 nmL in-lbl");
+          m.l1.style.fill = "";
+          m.l2.style.fill = "";
+          m.val.textContent = "";
+          m.lb.textContent = "";
+        } else if (s.ic.status === "estimate" && Number.isFinite(s.ic.hit_est_pct)) {
+          const key = Math.max(0, Math.min(100, Math.round(s.ic.hit_est_pct)));
+          const ink = textInk(key);
+          m.el.setAttribute("class", "u est-block");
+          m.el.style.fill = activeRamp.css[key];
+          m.tag.textContent = "ESTIMATE";
+          m.l1.setAttribute("y", m.baseY + 42);
+          m.l2.setAttribute("y", m.baseY + 55);
+          m.l1.setAttribute("class", "ul in-lbl");
+          m.l2.setAttribute("class", "ul ul2 in-lbl");
+          m.val.textContent = `~${Math.round(s.ic.hit_est_pct)} %`;
+          m.lb.textContent = Number.isFinite(s.ic.lower_bound_pct)
+            ? `≥${Math.round(s.ic.lower_bound_pct)} %`
+            : "";
+          for (const tEl of [m.tag, m.l1, m.l2, m.val, m.lb]) tEl.style.fill = ink;
+        } else {
+          const ink = textInk(null);
+          m.el.setAttribute("class", "u off est-block");
+          m.el.style.fill = "var(--off-fill)";
+          m.tag.textContent = "ESTIMATE";
+          m.l1.setAttribute("y", m.baseY + 44);
+          m.l2.setAttribute("y", m.baseY + 57);
+          m.l1.setAttribute("class", "ul in-lbl");
+          m.l2.setAttribute("class", "ul ul2 in-lbl");
+          m.val.textContent = s.ic.status === "too_little_traffic" ? "low traffic" : "no tel.";
+          m.lb.textContent = `${fmtGbps(s.ic.l2_out_gbps)} GB/s`;
+          for (const tEl of [m.tag, m.l1, m.l2, m.val, m.lb]) tEl.style.fill = ink;
+        }
+      }
+
+      // Dynamic PCIe die block (measured shader traffic when counter service streams PCIe, else unmeasured hatch).
+      if (pcieCell) {
+        const pciePct = pcieBusyPct(s);
+        if (pciePct == null) {
+          pcieCell.el.setAttribute("class", "nm");
+          pcieCell.el.style.fill = "";
+          pcieCell.l1.textContent = pcieCell.defaultL1;
+          pcieCell.l2.textContent = pcieCell.defaultL2;
+          pcieCell.l1.setAttribute("class", "ul nmL in-lbl");
+          pcieCell.l2.setAttribute("class", "ul ul2 nmL in-lbl");
+          pcieCell.l1.style.fill = "";
+          pcieCell.l2.style.fill = "";
+        } else {
+          const key = Math.max(0, Math.min(100, Math.round(pciePct)));
+          const ink = textInk(key);
+          const totalGbps = Math.max(0, s.pcie_rx) + Math.max(0, s.pcie_tx);
+          pcieCell.el.setAttribute("class", "u");
+          pcieCell.el.style.fill = activeRamp.css[key];
+          pcieCell.l1.textContent = "PCIe shader";
+          pcieCell.l2.textContent = `${fmtGbps(totalGbps)} GB/s`;
+          pcieCell.l1.setAttribute("class", "ul in-lbl");
+          pcieCell.l2.setAttribute("class", "ul ul2 in-lbl");
+          pcieCell.l1.style.fill = ink;
+          pcieCell.l2.style.fill = ink;
+        }
+      }
+
       if (glowOn) updateGlows(s);
 
       const umc = Math.max(0, Math.min(100, Math.round(s.top.umc || 0)));
@@ -1129,7 +1323,15 @@
         for (const tEl of R.thr) tEl.style.fill = hasThr ? "var(--alert)" : "";
       }
       if (R.pcie) {
-        R.pcie.textContent = `PCIe ${cfg.chip.pcieGen}.0 capable · link ${st.pcie} · traffic not measured`;
+        if (s.pcie_rx != null && s.pcie_tx != null) {
+          R.pcie.setAttribute("y", 838);
+          R.pcie.textContent = `PCIe ${cfg.chip.pcieGen}.0 · ${st.pcie} · RD ${fmtGbps(s.pcie_rx)} / WR ${fmtGbps(s.pcie_tx)} GB/s`;
+          if (R.pcieSub) R.pcieSub.textContent = "shader traffic only (copy engines not included)";
+        } else {
+          R.pcie.setAttribute("y", 846);
+          R.pcie.textContent = `PCIe ${cfg.chip.pcieGen}.0 capable · link ${st.pcie} · traffic not measured`;
+          if (R.pcieSub) R.pcieSub.textContent = "";
+        }
       }
       if (R.progs) {
         R.progs.forEach((row, i) => {

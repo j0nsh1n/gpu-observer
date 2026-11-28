@@ -469,7 +469,7 @@ function makeIdleFrame(seq, t) {
   check("adapter formats pcie link text", scene.st.pcie === "x16 at 16.0 GT/s");
   check("adapter maps programs to diagram rows", scene.progs.length === 2 && scene.progs[0][0] === "game.exe" && scene.progs[0][1] === 94);
 
-  // Diagram unmeasured cells
+  // Diagram unmeasured cells (absent root counter service)
   const mallEl = queryAll(byId("chip"), '[data-k="mall"]')[0];
   const pcieEl = queryAll(byId("chip"), '[data-k="pcie"]')[0];
   check("Infinity Cache rendered as unmeasured hatch", !!mallEl && mallEl.classList.contains("nm"));
@@ -477,7 +477,113 @@ function makeIdleFrame(seq, t) {
   check("L2 size from the driver (KiB) shows as 8 MB", app.diagram.unitInfo("ea", null).name.includes("(8 MB)"));
   check("Infinity Cache info says Not measured", app.diagram.unitInfo("mall", null).scope === "Not measured");
   check("PCIe info says Not measured", app.diagram.unitInfo("pcie", null).scope === "Not measured");
+  check("Details IC tile shows Not measured when absent", byId("obs-t-ic").querySelector(".value").textContent === "Not measured" && byId("obs-ic-badge").hidden === true);
+  check("Details PCIe tile shows Not measured when absent", byId("obs-t-pcie").querySelector(".value").textContent === "Not measured" && byId("obs-pcie-badge").hidden === true);
   check("dark theme note mentions brightness", app.diagram.getNoteLast().includes("Brightness is busy share, not heat."));
+
+  // 1b. Root counter service active: Infinity Cache (ESTIMATE) + PCIe (measured shader traffic)
+  const busyFrameWithCounters = makeBusyFrame(2, now + 50);
+  nextLiveReply = {
+    ...nextLiveReply,
+    server_time: now + 50,
+    frames: [busyFrameWithCounters],
+    counters: {
+      state: "counting",
+      slot: "0000:03:00.0",
+      multiplexed: true,
+      age_ms: 120,
+      note: null,
+      l2_fabric_rd_gbps: 1000.0,
+      l2_fabric_wr_gbps: 524.0,
+      l2_fabric_age_ms: 120,
+      pcie_shader_rd_gbps: 14.5,
+      pcie_shader_wr_gbps: 3.25,
+      pcie_shader_age_ms: 350,
+      ic_estimate: {
+        status: "estimate",
+        hit_est_pct: 75.5,
+        lower_bound_pct: 57.7,
+        l2_out_gbps: 1524.0,
+        l2_rd_gbps: 1000.0,
+        l2_wr_gbps: 524.0,
+        dram_est_gbps: 373.6,
+        peak_dram_gbps: 644.1,
+      },
+    },
+  };
+  await app.pollOnce();
+  check("Infinity Cache lit as estimate block", mallEl.classList.contains("u") && mallEl.classList.contains("est-block") && !mallEl.classList.contains("nm"));
+  check("Infinity Cache fill uses ramp colour", !!mallEl.style.fill && mallEl.style.fill.startsWith("rgb("));
+  const icInfo = app.diagram.unitInfo("mall", null);
+  check("Infinity Cache tooltip scope is ESTIMATE", icInfo.scope === "ESTIMATE");
+  check("Infinity Cache tooltip shows hit_est and lower bound", icInfo.val.includes("75.5") && icInfo.val.includes("57.7"));
+  check("Infinity Cache tooltip shows L2out, DRAM_est, and all caveats",
+    icInfo.note.includes("1524") &&
+    icInfo.note.includes("374") &&
+    icInfo.note.includes("busy share is not bytes") &&
+    icInfo.note.includes("copy engines") &&
+    icInfo.note.includes("compression") &&
+    icInfo.note.includes("write-backs")
+  );
+  check("PCIe block switches from unmeasured hatch to measured", pcieEl.classList.contains("u") && !pcieEl.classList.contains("nm"));
+  const pcieInfo = app.diagram.unitInfo("pcie", null);
+  check("PCIe tooltip scope says Shader traffic only", pcieInfo.scope === "Shader traffic only");
+  check("PCIe tooltip shows RD/WR GB/s and copy-engine caveat", pcieInfo.val.includes("14.5") && pcieInfo.val.includes("3.25") && pcieInfo.note.includes("copy engines not included"));
+  const pcieSlotLine = queryAll(byId("chip"), ".pcie-line")[0];
+  const pcieSubLine = queryAll(byId("chip"), ".pcie-sub")[0];
+  check("PCIe slot line shows RD/WR GB/s", pcieSlotLine && pcieSlotLine.textContent.includes("14.5") && pcieSlotLine.textContent.includes("3.25"));
+  check("PCIe slot sub-line labels shader traffic only", pcieSubLine && pcieSubLine.textContent.includes("shader traffic only (copy engines not included)"));
+  check("Details IC tile shows ESTIMATE badge, hit_est, lower bound, and caveats",
+    !byId("obs-ic-badge").hidden &&
+    byId("obs-ic-badge").textContent === "ESTIMATE" &&
+    byId("obs-t-ic").querySelector(".value").textContent.includes("75.5") &&
+    byId("obs-t-ic").querySelector(".note").textContent.includes("57.7") &&
+    !byId("obs-ic-caveats").hidden &&
+    byId("obs-ic-caveats").textContent.includes("busy share is not bytes")
+  );
+  check("Details PCIe tile shows RD/WR GB/s and shader-only label",
+    !byId("obs-pcie-badge").hidden &&
+    byId("obs-t-pcie").querySelector(".value").textContent.includes("14.5") &&
+    byId("obs-t-pcie").querySelector(".value").textContent.includes("3.25") &&
+    byId("obs-t-pcie").querySelector(".note").textContent.includes("copy engines not included")
+  );
+
+  // 1c. Too little traffic (< 5 GB/s) keeps ESTIMATE marker and unlit hollow block
+  nextLiveReply = {
+    ...nextLiveReply,
+    server_time: now + 75,
+    frames: [makeBusyFrame(3, now + 75)],
+    counters: {
+      ...nextLiveReply.counters,
+      ic_estimate: {
+        status: "too_little_traffic",
+        hit_est_pct: null,
+        lower_bound_pct: 0.0,
+        l2_out_gbps: 1.8,
+        l2_rd_gbps: 1.2,
+        l2_wr_gbps: 0.6,
+        dram_est_gbps: 12.9,
+        peak_dram_gbps: 644.1,
+      },
+    },
+  };
+  await app.pollOnce();
+  check("IC < 5 GB/s block is hollow est-block", mallEl.classList.contains("off") && mallEl.classList.contains("est-block"));
+  check("IC < 5 GB/s tooltip says Too little traffic", app.diagram.unitInfo("mall", null).val.includes("Too little traffic"));
+  check("Details IC tile says Too little traffic", byId("obs-t-ic").querySelector(".value").textContent === "Too little traffic");
+
+  // 1d. Counter service absent again: both revert to Not measured hatch
+  nextLiveReply = {
+    ...nextLiveReply,
+    server_time: now + 90,
+    frames: [makeBusyFrame(4, now + 90)],
+    counters: null,
+  };
+  await app.pollOnce();
+  check("IC reverts to unmeasured hatch when service absent", mallEl.classList.contains("nm"));
+  check("PCIe reverts to unmeasured hatch when service absent", pcieEl.classList.contains("nm"));
+  check("PCIe slot line reverts to traffic not measured", pcieSlotLine.textContent.includes("traffic not measured") && pcieSubLine.textContent === "");
+  check("Details tiles revert to Not measured", byId("obs-t-ic").querySelector(".value").textContent === "Not measured" && byId("obs-t-pcie").querySelector(".value").textContent === "Not measured");
 
   // Observer tiles, bars, sparklines, SE grid, programs table
   check("core tile shows 2980 MHz", byId("obs-t-core").querySelector(".value").textContent === "2980");
@@ -493,7 +599,7 @@ function makeIdleFrame(seq, t) {
   check("programs list escapes malicious name as text", byId("obs-prog-list").textContent.includes("<img src=x onerror=alert(1)>") && !hasTag(byId("obs-prog-list"), "img"));
 
   // 2. Idle-gated frame: die cells hollow, umc stays filled, resting banner shown
-  const idleFrame = makeIdleFrame(2, now + 100);
+  const idleFrame = makeIdleFrame(5, now + 100);
   nextLiveReply = { ...nextLiveReply, frames: [idleFrame], server_time: now + 100 };
   await app.pollOnce();
   const cpgRect = queryAll(byId("chip"), '[data-k="cpg"]')[0];
@@ -580,7 +686,7 @@ function makeIdleFrame(seq, t) {
     mmr_samples_per_frame: 50,
     matrix_note: "",
     logging,
-    frames: [{ ...idleFrame, seq: 3, mmr_state: "unsupported", mmr_note: "GC 10.3.6 is not GFX12" }],
+    frames: [{ ...idleFrame, seq: 6, mmr_state: "unsupported", mmr_note: "GC 10.3.6 is not GFX12" }],
     programs: [],
     programs_error: null,
   };

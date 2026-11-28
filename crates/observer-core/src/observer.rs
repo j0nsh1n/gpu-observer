@@ -308,6 +308,19 @@ pub struct BoardTelemetry {
     pub throttle_raw: Option<u64>,
 }
 
+/// Optional hardware-counter values recorded in trailing CSV columns (empty when absent).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CounterCsvValues {
+    pub ic_hit_est_pct: Option<f64>,
+    pub ic_hit_lower_bound_pct: Option<f64>,
+    pub pcie_shader_rd_gbps: Option<f64>,
+    pub pcie_shader_wr_gbps: Option<f64>,
+}
+
+/// Callback supplying optional per-frame hardware-counter CSV values for `(slot, telemetry, now_ms)`.
+pub type CounterCsvProvider =
+    Arc<dyn Fn(&str, &BoardTelemetry, Millis) -> Option<CounterCsvValues> + Send + Sync>;
+
 /// One 100 ms observer frame stored in the 60 s ring buffer and serialized to JSON/CSV.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ObserverFrame {
@@ -322,6 +335,9 @@ pub struct ObserverFrame {
     pub units: Option<UnitPercentages>,
     pub se: Option<[SePercentages; 4]>,
     pub telemetry: BoardTelemetry,
+    /// Optional trailing CSV counter values (empty in CSV when absent).
+    #[serde(skip)]
+    pub counter_csv: Option<CounterCsvValues>,
 }
 
 impl ObserverFrame {
@@ -418,8 +434,8 @@ impl std::fmt::Display for LogError {
     }
 }
 
-/// Exact CSV column list (5 metadata + 24 pipeline units + 52 SE + 26 telemetry = 107).
-pub const CSV_COLUMNS: [&str; 107] = [
+/// Exact CSV column list (5 metadata + 24 pipeline units + 52 SE + 26 telemetry + 4 counters = 111).
+pub const CSV_COLUMNS: [&str; 111] = [
     // Metadata (5)
     "time_iso",
     "elapsed_ms",
@@ -534,6 +550,11 @@ pub const CSV_COLUMNS: [&str; 107] = [
     "vram_total_bytes",
     "throttle_names",
     "throttle_raw_hex",
+    // Optional root hardware counters (4; empty when service is absent)
+    "ic_hit_est_pct",
+    "ic_hit_lower_bound_pct",
+    "pcie_shader_rd_gbps",
+    "pcie_shader_wr_gbps",
 ];
 
 fn local_parts(ms: Millis, clock: &dyn DayClock) -> (Date, u32, u32, u32, u32, i32) {
@@ -607,6 +628,14 @@ fn push_opt_f64_1(row: &mut String, val: Option<f64>) {
     if let Some(v) = val {
         use std::fmt::Write as _;
         let _ = write!(row, "{v:.1}");
+    }
+}
+
+fn push_opt_f64_2(row: &mut String, val: Option<f64>) {
+    row.push(',');
+    if let Some(v) = val {
+        use std::fmt::Write as _;
+        let _ = write!(row, "{v:.2}");
     }
 }
 
@@ -699,6 +728,11 @@ pub fn format_csv_row(frame: &ObserverFrame, started_at: Millis, clock: &dyn Day
     if let Some(raw) = tel.throttle_raw {
         let _ = write!(row, "0x{raw:x}");
     }
+    let counters = frame.counter_csv.unwrap_or_default();
+    push_opt_f64_1(&mut row, counters.ic_hit_est_pct);
+    push_opt_f64_1(&mut row, counters.ic_hit_lower_bound_pct);
+    push_opt_f64_2(&mut row, counters.pcie_shader_rd_gbps);
+    push_opt_f64_2(&mut row, counters.pcie_shader_wr_gbps);
     row.push('\n');
     row
 }
@@ -1646,6 +1680,7 @@ impl ObserverEngine {
             units: mmr_outcome.units,
             se: mmr_outcome.se,
             telemetry,
+            counter_csv: None,
         };
 
         if self.ring.len() == RING_CAPACITY {
@@ -1811,6 +1846,7 @@ struct SharedState {
     discover_generation: u64,
 
     logger: CsvLogger,
+    counter_csv_provider: Option<CounterCsvProvider>,
     shutdown: bool,
     /// Bumped under the lock on every mode or card request; the engine reads
     /// it without the lock to avoid opening the render node on a stale mode.
@@ -1942,6 +1978,7 @@ impl GpuObserver {
                 discover_requested: false,
                 discover_generation: 0,
                 logger,
+                counter_csv_provider: None,
                 shutdown: false,
                 mode_requests,
             }),
@@ -2066,6 +2103,13 @@ impl GpuObserver {
         let (lock, _) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.fdinfo_active_slots = active_slots;
+    }
+
+    /// Registers an optional provider supplying trailing CSV counter values on each recorded frame.
+    pub fn set_counter_csv_provider(&self, provider: CounterCsvProvider) {
+        let (lock, _) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.counter_csv_provider = Some(provider);
     }
 
     /// Returns the current observer mode without extending the viewer lease.
@@ -2223,7 +2267,7 @@ fn worker_loop(
 
         // Run the 100 ms sampling tick completely outside the mutex so HTTP
         // routes never block behind the 50 x 2 ms MMR register loop.
-        let (frame, disappeared) = engine.tick_inner(true, logging_active, false);
+        let (mut frame, disappeared) = engine.tick_inner(true, logging_active, false);
 
         {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2234,7 +2278,13 @@ fn worker_loop(
                 guard.active_card = engine.active_card.as_ref().map(PublishedCard::from);
                 guard.chip_layout = engine.chip_layout;
                 guard.selected_slot = engine.selected_slot.clone();
-                if let Some(ref f) = frame {
+                if let Some(ref mut f) = frame {
+                    if let (Some(provider), Some(card)) = (
+                        guard.counter_csv_provider.as_ref(),
+                        guard.active_card.as_ref(),
+                    ) {
+                        f.counter_csv = provider(&card.slot, &f.telemetry, f.t);
+                    }
                     if guard.ring.len() == RING_CAPACITY {
                         guard.ring.pop_front();
                     }
@@ -2898,10 +2948,11 @@ mod tests {
                 reported_power_w: None,
                 ..Default::default()
             },
+            counter_csv: None,
         };
         logger.write_frame(&idle_frame);
 
-        // Frame 2: active MMR + throttle names + full telemetry.
+        // Frame 2: active MMR + throttle names + full telemetry + optional counters.
         let active_frame = ObserverFrame {
             seq: 2,
             t: start_ms + 200,
@@ -2927,6 +2978,12 @@ mod tests {
                 throttle_raw: Some(0x10_0000_0001),
                 ..Default::default()
             },
+            counter_csv: Some(CounterCsvValues {
+                ic_hit_est_pct: Some(82.5),
+                ic_hit_lower_bound_pct: Some(41.2),
+                pcie_shader_rd_gbps: Some(12.34),
+                pcie_shader_wr_gbps: Some(3.45),
+            }),
         };
         logger.write_frame(&active_frame);
 
@@ -2943,7 +3000,7 @@ mod tests {
             assert_eq!(line.split(',').count(), CSV_COLUMNS.len());
         }
 
-        // Verify idle_gated row has empty cells for MMR units and missing power (never 0 or 65535).
+        // Verify idle_gated row has empty cells for MMR units, missing power, and absent counters.
         let row1: Vec<&str> = lines[1].split(',').collect();
         assert_eq!(row1[3], "idle_gated");
         assert_eq!(row1[5], ""); // gui_pct empty
@@ -2953,15 +3010,27 @@ mod tests {
             .position(|&c| c == "reported_power_w")
             .unwrap();
         assert_eq!(row1[power_idx], "");
+        assert_eq!(row1[CSV_COLUMNS.len() - 4], "");
+        assert_eq!(row1[CSV_COLUMNS.len() - 3], "");
+        assert_eq!(row1[CSV_COLUMNS.len() - 2], "");
+        assert_eq!(row1[CSV_COLUMNS.len() - 1], "");
         assert!(!lines[1].contains("65535"));
 
-        // Verify active row values.
+        // Verify active row values including trailing hardware-counter columns.
         let row2: Vec<&str> = lines[2].split(',').collect();
         assert_eq!(row2[3], "active");
         assert_eq!(row2[5], "84.0");
         assert_eq!(row2[power_idx], "245");
-        assert_eq!(row2[CSV_COLUMNS.len() - 2], "PPT0;TEMP_HOTSPOT");
-        assert_eq!(row2[CSV_COLUMNS.len() - 1], "0x1000000001");
+        let throttle_idx = CSV_COLUMNS
+            .iter()
+            .position(|&c| c == "throttle_names")
+            .unwrap();
+        assert_eq!(row2[throttle_idx], "PPT0;TEMP_HOTSPOT");
+        assert_eq!(row2[throttle_idx + 1], "0x1000000001");
+        assert_eq!(row2[CSV_COLUMNS.len() - 4], "82.5");
+        assert_eq!(row2[CSV_COLUMNS.len() - 3], "41.2");
+        assert_eq!(row2[CSV_COLUMNS.len() - 2], "12.34");
+        assert_eq!(row2[CSV_COLUMNS.len() - 1], "3.45");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3002,6 +3071,7 @@ mod tests {
             units: None,
             se: None,
             telemetry: BoardTelemetry::default(),
+            counter_csv: None,
         };
         let clock = fixed_offset(0);
         let one_row_len = format_csv_row(&sample_frame, 1_000_000, &clock).len() as u64;

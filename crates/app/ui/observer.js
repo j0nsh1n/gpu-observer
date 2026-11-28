@@ -121,6 +121,145 @@
     return { d, peak };
   }
 
+  function formatGbps(v) {
+    if (!Number.isFinite(v)) return "N/A";
+    if (v >= 100) return v.toFixed(0);
+    if (v >= 10) return v.toFixed(1);
+    return v.toFixed(2);
+  }
+
+  function formatAge(ageMs) {
+    if (!Number.isFinite(ageMs) || ageMs < 0) return "";
+    if (ageMs < 1000) return `${Math.round(ageMs)} ms ago`;
+    return `${(ageMs / 1000).toFixed(1)} s ago`;
+  }
+
+  const IC_CAVEATS_TEXT = "Estimate only — busy share is not bytes; display, copy engines and video also use memory; compression and write-backs can skew the ratio.";
+
+  function renderCounterTiles(counters) {
+    const icBox = document.getElementById("obs-t-ic");
+    const icBadge = document.getElementById("obs-ic-badge");
+    const icCaveats = document.getElementById("obs-ic-caveats");
+    const pcieBox = document.getElementById("obs-t-pcie");
+    const pcieBadge = document.getElementById("obs-pcie-badge");
+    const pcieScope = document.getElementById("obs-pcie-scope");
+
+    const setCounterTile = (box, value, unit, note, has) => {
+      if (!box) return;
+      const vEl = box.querySelector(".value");
+      const uEl = box.querySelector(".unit");
+      const nEl = box.querySelector(".note");
+      if (vEl) {
+        vEl.textContent = value;
+        vEl.classList.toggle("muted-value", !has);
+      }
+      if (uEl) uEl.textContent = has ? unit : "";
+      if (nEl) nEl.textContent = note;
+    };
+
+    if (!counters || typeof counters !== "object") {
+      setCounterTile(icBox, "Not measured", "", "Root counter service not running.", false);
+      if (icBadge) icBadge.hidden = true;
+      if (icCaveats) { icCaveats.hidden = true; icCaveats.textContent = ""; }
+      setCounterTile(pcieBox, "Not measured", "", "Root counter service not running.", false);
+      if (pcieBadge) pcieBadge.hidden = true;
+      if (pcieScope) { pcieScope.hidden = true; pcieScope.textContent = ""; }
+      return;
+    }
+
+    if (counters.state === "conflict") {
+      const reason = counters.note ? `Conflict: ${counters.note}` : "Counter conflict detected.";
+      setCounterTile(icBox, "Not measured", "", reason, false);
+      if (icBadge) icBadge.hidden = true;
+      if (icCaveats) { icCaveats.hidden = true; icCaveats.textContent = ""; }
+      setCounterTile(pcieBox, "Not measured", "", reason, false);
+      if (pcieBadge) pcieBadge.hidden = true;
+      if (pcieScope) { pcieScope.hidden = true; pcieScope.textContent = ""; }
+      return;
+    }
+
+    if (counters.state === "starting") {
+      setCounterTile(icBox, "Starting…", "", "Root counter service is starting.", false);
+      if (icBadge) icBadge.hidden = true;
+      if (icCaveats) { icCaveats.hidden = true; icCaveats.textContent = ""; }
+      setCounterTile(pcieBox, "Starting…", "", "Root counter service is starting.", false);
+      if (pcieBadge) pcieBadge.hidden = true;
+      if (pcieScope) { pcieScope.hidden = true; pcieScope.textContent = ""; }
+      return;
+    }
+
+    const ic = counters.ic_estimate;
+    if (ic && typeof ic === "object") {
+      if (icBadge) icBadge.hidden = false;
+      const l2Out = formatGbps(ic.l2_out_gbps);
+      const l2Rd = formatGbps(ic.l2_rd_gbps);
+      const l2Wr = formatGbps(ic.l2_wr_gbps);
+      const dramEst = Number.isFinite(ic.dram_est_gbps) ? `${formatGbps(ic.dram_est_gbps)} GB/s` : "N/A";
+      const lbTxt = Number.isFinite(ic.lower_bound_pct) ? `${ic.lower_bound_pct.toFixed(1)}%` : "N/A";
+      const ageTxt = Number.isFinite(counters.l2_fabric_age_ms) ? ` · ${formatAge(counters.l2_fabric_age_ms)}` : "";
+
+      if (ic.status === "estimate" && Number.isFinite(ic.hit_est_pct)) {
+        setCounterTile(
+          icBox,
+          `~${ic.hit_est_pct.toFixed(1)}`,
+          "% hit share",
+          `Lower bound ≥ ${lbTxt} · L2→fabric ${l2Out} GB/s (RD ${l2Rd} / WR ${l2Wr}) · DRAM est ${dramEst}${ageTxt}`,
+          true
+        );
+      } else if (ic.status === "too_little_traffic") {
+        setCounterTile(
+          icBox,
+          "Too little traffic",
+          "",
+          `L2→fabric ${l2Out} GB/s (< 5 GB/s threshold) · DRAM est ${dramEst} · lower bound ≥ ${lbTxt}${ageTxt}`,
+          false
+        );
+      } else {
+        setCounterTile(
+          icBox,
+          "No UMC/UCLK",
+          "",
+          `L2→fabric ${l2Out} GB/s · waiting for gpu_metrics UMC/UCLK${ageTxt}`,
+          false
+        );
+      }
+      if (icCaveats) {
+        icCaveats.hidden = false;
+        icCaveats.textContent = IC_CAVEATS_TEXT;
+      }
+    } else {
+      setCounterTile(icBox, "Waiting…", "", "Waiting for first multiplexed L2 fabric window.", false);
+      if (icBadge) icBadge.hidden = false;
+      if (icCaveats) { icCaveats.hidden = true; icCaveats.textContent = ""; }
+    }
+
+    if (Number.isFinite(counters.pcie_shader_rd_gbps) && Number.isFinite(counters.pcie_shader_wr_gbps)) {
+      if (pcieBadge) pcieBadge.hidden = false;
+      const ageTxt = Number.isFinite(counters.pcie_shader_age_ms) ? ` · ${formatAge(counters.pcie_shader_age_ms)}` : "";
+      setCounterTile(
+        pcieBox,
+        `RD ${formatGbps(counters.pcie_shader_rd_gbps)} / WR ${formatGbps(counters.pcie_shader_wr_gbps)}`,
+        " GB/s",
+        `Shader traffic only (copy engines not included)${ageTxt}`,
+        true
+      );
+      if (pcieScope) {
+        pcieScope.hidden = false;
+        pcieScope.textContent = "Counts GPU shader reads from and writes to host memory (GC_EA_SE). SDMA copy engines and CPU BAR transfers are not counted.";
+      }
+    } else {
+      if (pcieBadge) pcieBadge.hidden = false;
+      setCounterTile(
+        pcieBox,
+        "Waiting…",
+        "",
+        "Shader traffic only (copy engines not included) · waiting for multiplexed window.",
+        false
+      );
+      if (pcieScope) { pcieScope.hidden = true; pcieScope.textContent = ""; }
+    }
+  }
+
   function createPanels() {
     let obsDom = null;
     let obsData = null;
@@ -610,6 +749,8 @@
         const throttleBadge = document.getElementById("obs-throttle-badge");
         if (throttleBadge) throttleBadge.hidden = true;
       }
+
+      renderCounterTiles(data ? data.counters : null);
 
       const unitsMeta = document.getElementById("obs-units-meta");
       if (unitsMeta) {
