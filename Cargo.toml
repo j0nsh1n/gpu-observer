@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/observer-core", "crates/app", "crates/counters"]
+members = ["crates/observer-core", "crates/app", "crates/counters", "crates/recorder"]
 
 [workspace.package]
 version = "0.1.0"
