@@ -1,0 +1,454 @@
+--- dashboard@ecb1101:src/gpu.rs+src/gpu_rules.rs(fdinfo)
++++ observer-core:crates/observer-core/src/fdinfo.rs
+@@ -0,0 +1,18 @@
++//! Per-process GPU memory and engine usage reader from `/proc/<pid>/fdinfo`.
++//!
++//! Extracted from `home-server-dashboard` (`ecb1101`): `src/gpu.rs` (DRM
++//! fdinfo parsing and per-process client deduplication), `src/gpu_rules.rs`
++//! (engine busy share calculation and process ranking), and `src/main.rs`
++//! (`active_gpu_slots` threshold check for the GFXOFF gate).
++//!
++//! Read-only: every function here only reads `/proc` files and inspects
++//! symlink path text; nothing under the device directory is opened.
++
++use std::collections::{HashMap, HashSet};
++use std::fs;
++use std::path::Path;
++
++use serde::Serialize;
++
++use crate::clock::Millis;
++
+@@ -3,0 +22 @@
++
+@@ -28 +47 @@
+-    /// Filled by the collector from two rounds of `engine_clients`.
++    /// Filled by [`ProcessTracker`] from two rounds of `engine_clients`.
+@@ -91,0 +111 @@
++
+@@ -97 +117,4 @@
+-fn collect_processes(
++/// Scans `proc_root` for processes holding DRM file descriptors belonging to
++/// any PCI slot in `slots`, deduplicating clients per process and dropping
++/// entries below [`MIN_LISTED_BYTES`].
++pub fn collect_processes(
+@@ -191,0 +215,8 @@
++/// Convenience wrapper for scanning a single PCI slot.
++pub fn collect_processes_for_slot(proc_root: &Path, slot: &str) -> Result<Vec<GpuProcess>, String> {
++    let mut slots = HashSet::with_capacity(1);
++    slots.insert(slot.to_string());
++    let mut by_slot = collect_processes(proc_root, &slots)?;
++    Ok(by_slot.remove(slot).unwrap_or_default())
++}
++
+@@ -205,16 +235,0 @@
+-fn is_card(name: &str) -> bool {
+-    name.strip_prefix("card")
+-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+-}
+-
+-fn uevent_value(text: &str, key: &str) -> Option<String> {
+-    text.lines().find_map(|line| {
+-        let (found, value) = line.split_once('=')?;
+-        (found == key && !value.is_empty()).then(|| value.to_string())
+-    })
+-}
+-
+-fn read_text(path: &Path) -> Result<String, String> {
+-    fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))
+-}
+-
+@@ -257,0 +273,5 @@
++
++// ---------------------------------------------------------------------------
++// Per-process engine usage rates and GFXOFF gate activity signal
++// ---------------------------------------------------------------------------
++
+@@ -348,0 +369,112 @@
++
++/// Returns every PCI slot where at least one process used at least
++/// `threshold_percent` of the graphics or compute engine.
++pub fn active_slots(
++    by_slot: &HashMap<String, Vec<GpuProcess>>,
++    threshold_percent: f64,
++) -> HashSet<String> {
++    let mut slots = HashSet::new();
++    for (slot, processes) in by_slot {
++        if slot.is_empty() {
++            continue;
++        }
++        let busy = processes.iter().any(|p| {
++            (p.gfx.state == RateState::Ok && p.gfx.percent.is_some_and(|v| v >= threshold_percent))
++                || (p.compute.state == RateState::Ok
++                    && p.compute.percent.is_some_and(|v| v >= threshold_percent))
++        });
++        if busy {
++            slots.insert(slot.clone());
++        }
++    }
++    slots
++}
++
++struct SlotHistory {
++    at_ms: Millis,
++    clients: HashMap<ClientKey, ClientEngine>,
++}
++
++/// Stateful two-round tracker that turns raw `/proc` DRM fdinfo scans into
++/// ranked per-process engine percentages and GFXOFF gate activity signals.
++#[derive(Default)]
++pub struct ProcessTracker {
++    previous: HashMap<String, SlotHistory>,
++}
++
++impl ProcessTracker {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn reset(&mut self) {
++        self.previous.clear();
++    }
++
++    /// Reads `/proc` for `slots`, fills `gfx` and `compute` rates from the
++    /// prior round, and ranks programs busiest-first then by resident VRAM.
++    pub fn sample(
++        &mut self,
++        proc_root: &Path,
++        slots: &HashSet<String>,
++        now_ms: Millis,
++    ) -> Result<HashMap<String, Vec<GpuProcess>>, String> {
++        let mut by_slot = collect_processes(proc_root, slots)?;
++        for slot in slots {
++            let processes = by_slot.entry(slot.clone()).or_default();
++            self.apply_rates(slot, processes, now_ms);
++        }
++        self.previous.retain(|slot, _| slots.contains(slot));
++        Ok(by_slot)
++    }
++
++    /// Reads `/proc` for one PCI slot, computes engine rates, and returns
++    /// ranked GPU-using programs.
++    pub fn sample_slot(
++        &mut self,
++        proc_root: &Path,
++        slot: &str,
++        now_ms: Millis,
++    ) -> Result<Vec<GpuProcess>, String> {
++        let mut processes = collect_processes_for_slot(proc_root, slot)?;
++        self.apply_rates(slot, &mut processes, now_ms);
++        Ok(processes)
++    }
++
++    fn apply_rates(&mut self, slot: &str, processes: &mut [GpuProcess], now_ms: Millis) {
++        let empty = HashMap::new();
++        let (prev_clients, elapsed_ms) = match self.previous.get(slot) {
++            Some(prev) => (&prev.clients, (now_ms as i64) - (prev.at_ms as i64)),
++            None => (&empty, 0),
++        };
++        for process in processes.iter_mut() {
++            process.gfx = process_rate(process, Engine::Graphics, prev_clients, elapsed_ms);
++            process.compute = process_rate(process, Engine::Compute, prev_clients, elapsed_ms);
++        }
++        rank(processes);
++        let mut next_clients = HashMap::new();
++        for process in processes.iter() {
++            for client in &process.engine_clients {
++                next_clients.insert((process.pid, client.client_id), *client);
++            }
++        }
++        self.previous.insert(
++            slot.to_string(),
++            SlotHistory {
++                at_ms: now_ms,
++                clients: next_clients,
++            },
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::symlink;
++    use std::path::PathBuf;
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    const SLOT1: &str = "0000:03:00.0";
++    const SLOT2: &str = "0000:04:00.0";
++
+@@ -357,0 +490,54 @@
++    fn scratch(label: &str) -> PathBuf {
++        static N: AtomicU64 = AtomicU64::new(0);
++        let n = N.fetch_add(1, Ordering::Relaxed);
++        let base = std::env::var_os("HOME")
++            .map(PathBuf::from)
++            .unwrap_or_else(|| PathBuf::from("."))
++            .join("home-server-dashboard-scratch")
++            .join("test-gpu-fdinfo")
++            .join(format!("{label}-{n}-{}", std::process::id()));
++        let _ = fs::remove_dir_all(&base);
++        fs::create_dir_all(&base).unwrap();
++        base
++    }
++
++    fn write_client(
++        proc_root: &Path,
++        pid: u32,
++        name: &str,
++        fd: &str,
++        slot: &str,
++        client_id: u64,
++        bytes: u64,
++    ) {
++        write_client_with(proc_root, pid, name, fd, slot, client_id, bytes, "");
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn write_client_with(
++        proc_root: &Path,
++        pid: u32,
++        name: &str,
++        fd: &str,
++        slot: &str,
++        client_id: u64,
++        bytes: u64,
++        extra: &str,
++    ) {
++        let dir = proc_root.join(pid.to_string());
++        fs::create_dir_all(dir.join("fd")).unwrap();
++        fs::create_dir_all(dir.join("fdinfo")).unwrap();
++        fs::write(dir.join("comm"), format!("{name}\n")).unwrap();
++        let link_path = dir.join("fd").join(fd);
++        let _ = fs::remove_file(&link_path);
++        symlink(format!("/dev/dri/card-{slot}"), link_path).unwrap();
++        let kib = bytes / 1024;
++        fs::write(
++            dir.join("fdinfo").join(fd),
++            format!(
++                "drm-driver:\tamdgpu\ndrm-pdev:\t{slot}\ndrm-client-id:\t{client_id}\ndrm-resident-vram:\t{kib} KiB\n{extra}"
++            ),
++        )
++        .unwrap();
++    }
++
+@@ -385,6 +571 @@
+-    fn a_counter_is_a_byte_count() {
+-        assert_eq!(parse_counter("17095983104\n").unwrap(), 17_095_983_104);
+-    }
+-
+-    #[test]
+-    fn read_gpus_counts_each_client_once_and_drops_tiny_opens() {
++    fn collect_processes_counts_each_client_once_and_drops_tiny_opens() {
+@@ -392,4 +572,0 @@
+-        write_card(&root, "card1", "amdgpu", "0000:03:00.0", 16_000, 4_000);
+-        write_card(&root, "card2", "amdgpu", "0000:04:00.0", 8_000, 1_000);
+-        // A connector node is not a second card.
+-        fs::write(root.join("drm").join("card1-DP-1"), "").unwrap();
+@@ -403 +580 @@
+-            "0000:03:00.0",
++            SLOT1,
+@@ -412 +589 @@
+-            "0000:03:00.0",
++            SLOT1,
+@@ -417,2 +594,2 @@
+-        write_client(&proc_root, 7, "shader", "1", "0000:03:00.0", 1, 600 * 1024);
+-        write_client(&proc_root, 7, "shader", "2", "0000:03:00.0", 2, 600 * 1024);
++        write_client(&proc_root, 7, "shader", "1", SLOT1, 1, 600 * 1024);
++        write_client(&proc_root, 7, "shader", "2", SLOT1, 2, 600 * 1024);
+@@ -420 +597 @@
+-        write_client(&proc_root, 9, "tiny", "1", "0000:03:00.0", 3, 4 * 1024);
++        write_client(&proc_root, 9, "tiny", "1", SLOT1, 3, 4 * 1024);
+@@ -429,9 +606 @@
+-        write_client(
+-            &proc_root,
+-            3,
+-            "encoder",
+-            "1",
+-            "0000:04:00.0",
+-            1,
+-            3 * 1024 * 1024,
+-        );
++        write_client(&proc_root, 3, "encoder", "1", SLOT2, 1, 3 * 1024 * 1024);
+@@ -443,5 +612,2 @@
+-        let memory = read_gpus(&proc_root, &root.join("drm")).unwrap();
+-        assert_eq!(memory.devices.len(), 2);
+-        assert_eq!(memory.devices[0].name, "amdgpu 0000:03:00.0");
+-        assert_eq!(memory.devices[0].total_bytes, 16_000);
+-        assert_eq!(memory.devices[0].used_bytes, 4_000);
++        let slots: HashSet<String> = [SLOT1.to_string(), SLOT2.to_string()].into_iter().collect();
++        let by_slot = collect_processes(&proc_root, &slots).unwrap();
+@@ -449,2 +615 @@
+-            memory.devices[0]
+-                .processes
++            by_slot[SLOT1]
+@@ -459,6 +624,4 @@
+-        assert_eq!(memory.devices[1].processes.len(), 1);
+-        assert_eq!(memory.devices[1].processes[0].name, "encoder");
+-        assert_eq!(
+-            memory.devices[1].processes[0].resident_bytes,
+-            3 * 1024 * 1024
+-        );
++        assert_eq!(by_slot[SLOT2].len(), 1);
++        assert_eq!(by_slot[SLOT2][0].name, "encoder");
++        assert_eq!(by_slot[SLOT2][0].resident_bytes, 3 * 1024 * 1024);
++        let _ = fs::remove_dir_all(&root);
+@@ -465,0 +629 @@
++
+@@ -468 +632 @@
+-        let root = two_cards("engine");
++        let root = scratch("engine");
+@@ -480,2 +644,2 @@
+-        let memory = read(&root).unwrap();
+-        let p = &device(&memory, SLOT1).processes[0];
++        let processes = collect_processes_for_slot(&proc_root, SLOT1).unwrap();
++        let p = &processes[0];
+@@ -492,0 +657 @@
++        let _ = fs::remove_dir_all(&root);
+@@ -497,12 +662,5 @@
+-        let root = two_cards("noengine");
+-        write_client(
+-            &root.join("proc"),
+-            42,
+-            "game",
+-            "3",
+-            SLOT1,
+-            7,
+-            2 * 1024 * 1024,
+-        );
+-        let memory = read(&root).unwrap();
+-        let p = &device(&memory, SLOT1).processes[0];
++        let root = scratch("noengine");
++        let proc_root = root.join("proc");
++        write_client(&proc_root, 42, "game", "3", SLOT1, 7, 2 * 1024 * 1024);
++        let processes = collect_processes_for_slot(&proc_root, SLOT1).unwrap();
++        let p = &processes[0];
+@@ -512,0 +671 @@
++        let _ = fs::remove_dir_all(&root);
+@@ -529 +688,2 @@
+-        let root = two_cards("enginededupe");
++        let root = scratch("enginededupe");
++        let proc_root = root.join("proc");
+@@ -532,10 +692 @@
+-            write_client_with(
+-                &root.join("proc"),
+-                42,
+-                "game",
+-                fd,
+-                SLOT1,
+-                7,
+-                2 * 1024 * 1024,
+-                lines,
+-            );
++            write_client_with(&proc_root, 42, "game", fd, SLOT1, 7, 2 * 1024 * 1024, lines);
+@@ -543,2 +694,2 @@
+-        let memory = read(&root).unwrap();
+-        let p = &device(&memory, SLOT1).processes[0];
++        let processes = collect_processes_for_slot(&proc_root, SLOT1).unwrap();
++        let p = &processes[0];
+@@ -547,0 +699 @@
++        let _ = fs::remove_dir_all(&root);
+@@ -552 +704 @@
+-        let root = two_cards("enginefill");
++        let root = scratch("enginefill");
+@@ -565,2 +717,2 @@
+-        let memory = read(&root).unwrap();
+-        let p = &device(&memory, SLOT1).processes[0];
++        let processes = collect_processes_for_slot(&proc_root, SLOT1).unwrap();
++        let p = &processes[0];
+@@ -570,0 +723,68 @@
++        let _ = fs::remove_dir_all(&root);
++    }
++
++    #[test]
++    fn tracker_computes_engine_rates_ranks_and_detects_active_slots() {
++        let root = scratch("tracker");
++        let proc_root = root.join("proc");
++        // Round 1 at t = 1000 ms: idle browser (more VRAM) and game (less VRAM).
++        write_client_with(
++            &proc_root,
++            10,
++            "browser",
++            "3",
++            SLOT1,
++            1,
++            10 * 1024 * 1024,
++            "drm-engine-gfx:\t100000000 ns\n",
++        );
++        write_client_with(
++            &proc_root,
++            20,
++            "game",
++            "3",
++            SLOT1,
++            2,
++            4 * 1024 * 1024,
++            "drm-engine-gfx:\t200000000 ns\n",
++        );
++
++        let mut tracker = ProcessTracker::new();
++        let slots: HashSet<String> = [SLOT1.to_string()].into_iter().collect();
++        let r1 = tracker.sample(&proc_root, &slots, 1_000).unwrap();
++        assert_eq!(r1[SLOT1][0].name, "browser");
++        assert_eq!(r1[SLOT1][0].gfx.state, RateState::Pending);
++        assert_eq!(r1[SLOT1][0].compute.state, RateState::Na);
++        assert!(active_slots(&r1, 5.0).is_empty());
++
++        // Round 2 at t = 2000 ms (1 s elapsed): browser +10 ms (1%), game +250 ms (25%).
++        write_client_with(
++            &proc_root,
++            10,
++            "browser",
++            "3",
++            SLOT1,
++            1,
++            10 * 1024 * 1024,
++            "drm-engine-gfx:\t110000000 ns\n",
++        );
++        write_client_with(
++            &proc_root,
++            20,
++            "game",
++            "3",
++            SLOT1,
++            2,
++            4 * 1024 * 1024,
++            "drm-engine-gfx:\t450000000 ns\n",
++        );
++        let r2 = tracker.sample(&proc_root, &slots, 2_000).unwrap();
++        // Busiest program ranks first even with less VRAM.
++        assert_eq!(r2[SLOT1][0].name, "game");
++        assert_eq!(r2[SLOT1][0].gfx.state, RateState::Ok);
++        assert!((r2[SLOT1][0].gfx.percent.unwrap() - 25.0).abs() < 1e-6);
++        assert_eq!(r2[SLOT1][1].name, "browser");
++        assert!((r2[SLOT1][1].gfx.percent.unwrap() - 1.0).abs() < 1e-6);
++        assert!(active_slots(&r2, 5.0).contains(SLOT1));
++        assert!(active_slots(&r2, 30.0).is_empty());
++        let _ = fs::remove_dir_all(&root);
+@@ -603,10 +823,3 @@
+-        let root = two_cards("readonly");
+-        write_client(
+-            &root.join("proc"),
+-            42,
+-            "game",
+-            "3",
+-            SLOT1,
+-            7,
+-            2 * 1024 * 1024,
+-        );
++        let root = scratch("readonly");
++        let proc_root = root.join("proc");
++        write_client(&proc_root, 42, "game", "3", SLOT1, 7, 2 * 1024 * 1024);
+@@ -620,3 +833,2 @@
+-        let memory = read(&root).unwrap();
+-        assert_eq!(memory.devices.len(), 2);
+-        assert_eq!(device(&memory, SLOT1).live.core_clock_mhz.value, Some(21));
++        let processes = collect_processes_for_slot(&proc_root, SLOT1).unwrap();
++        assert_eq!(processes.len(), 1);
+@@ -623,0 +836 @@
++        let _ = fs::remove_dir_all(&root);
+@@ -667 +880 @@
+-            ("gpu.rs", include_str!("gpu.rs")),
++            ("fdinfo.rs", include_str!("fdinfo.rs")),
+@@ -690,0 +904 @@
++}

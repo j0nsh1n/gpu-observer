@@ -1,0 +1,1005 @@
+--- dashboard@ecb1101:src/gpu_observer.rs
++++ observer-core:crates/observer-core/src/observer.rs
+@@ -11 +10,0 @@
+-use std::net::{IpAddr, SocketAddr};
+@@ -18,7 +16,0 @@
+-use axum::Json;
+-use axum::Router;
+-use axum::body::Bytes;
+-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
+-use axum::http::{HeaderMap, StatusCode, Uri, header};
+-use axum::response::{IntoResponse, Response};
+-use axum::routing::{get, post};
+@@ -27,2 +19,2 @@
+-use crate::audio_switch::{self, LocalPostRejection};
+-use crate::energy::{Date, DayClock, LibcClock};
++use crate::clock::{Date, DayClock, LibcClock, Millis, now_millis};
++use crate::fdinfo::{self, GpuProcess, ProcessTracker};
+@@ -30,2 +22,2 @@
+-    self, DiscoveryResult, Gfx12MmrReader, Gfx12Target, MmrError, RawGfx12Sample, SePercentages,
+-    UnitPercentages, WindowAccumulator,
++    self, ChipLayout, DiscoveryResult, Gfx12MmrReader, Gfx12Target, MmrError, RawGfx12Sample,
++    SePercentages, UnitPercentages, WindowAccumulator,
+@@ -34 +25,0 @@
+-use crate::snapshot::{self, Millis};
+@@ -378,0 +370 @@
++    pub chip_layout: Option<ChipLayout>,
+@@ -392,3 +384,4 @@
+-/// Default CSV folder: `$XDG_STATE_HOME/home-server-dashboard/gpu-logs/`
+-/// (fallback `$HOME/.local/state/home-server-dashboard/gpu-logs/`).
+-pub fn default_log_dir() -> Option<PathBuf> {
++/// Default CSV folder for a given application name:
++/// `$XDG_STATE_HOME/<app_name>/gpu-logs/` (fallback
++/// `$HOME/.local/state/<app_name>/gpu-logs/`).
++pub fn default_log_dir_for(app_name: &str) -> Option<PathBuf> {
+@@ -401 +394,7 @@
+-    Some(base.join("home-server-dashboard").join("gpu-logs"))
++    Some(base.join(app_name).join("gpu-logs"))
++}
++
++/// Default CSV folder: `$XDG_STATE_HOME/gpu-observer/gpu-logs/`
++/// (fallback `$HOME/.local/state/gpu-observer/gpu-logs/`).
++pub fn default_log_dir() -> Option<PathBuf> {
++    default_log_dir_for("gpu-observer")
+@@ -1035,0 +1035,9 @@
++    /// Reads chip layout on the already-open render node (`AMDGPU_INFO_DEV_INFO`).
++    /// Never opens a descriptor on its own.
++    fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
++        Err(MmrError {
++            raw_os_error: Some(libc::ENOSYS),
++            message: "device info not provided by backend".to_string(),
++            public_message: "device info not provided by backend".to_string(),
++        })
++    }
+@@ -1063,0 +1072,11 @@
++    fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
++        match &self.reader {
++            Some(r) => r.read_dev_info(),
++            None => Err(MmrError {
++                raw_os_error: Some(libc::EBADF),
++                message: "render node not open".to_string(),
++                public_message: "render node not open".to_string(),
++            }),
++        }
++    }
++
+@@ -1282 +1301 @@
+-        snapshot::now_millis()
++        now_millis()
+@@ -1306,0 +1326 @@
++    chip_layout: Option<ChipLayout>,
+@@ -1336,0 +1357 @@
++            chip_layout: None,
+@@ -1385,0 +1407 @@
++        self.chip_layout = None;
+@@ -1447,0 +1470 @@
++                self.chip_layout = None;
+@@ -1453,0 +1477 @@
++            self.chip_layout = None;
+@@ -1540,0 +1565,6 @@
++                            // Query read-only chip layout once while the render node is open anyway.
++                            if self.chip_layout.is_none()
++                                && let Ok(layout) = self.mmr.read_dev_info()
++                            {
++                                self.chip_layout = Some(layout);
++                            }
+@@ -1719,0 +1750 @@
++            chip_layout: self.chip_layout,
+@@ -1768,0 +1800 @@
++    chip_layout: Option<ChipLayout>,
+@@ -1801,0 +1834 @@
++        self.chip_layout = None;
+@@ -1853,0 +1887 @@
++            chip_layout: self.chip_layout,
+@@ -1868,0 +1903 @@
++    process_tracker: Mutex<ProcessTracker>,
+@@ -1897,0 +1933 @@
++                chip_layout: None,
+@@ -1920,0 +1957 @@
++            process_tracker: Mutex::new(ProcessTracker::new()),
+@@ -2033,0 +2071,58 @@
++    /// Returns the current observer mode without extending the viewer lease.
++    pub fn mode(&self) -> ObserverMode {
++        let (lock, _) = &*self.shared;
++        lock.lock().unwrap_or_else(|e| e.into_inner()).mode
++    }
++
++    /// Returns the current CSV logging status without extending the viewer lease.
++    pub fn logging_status(&self) -> LoggingStatus {
++        let (lock, _) = &*self.shared;
++        lock.lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .logger
++            .status()
++    }
++
++    /// Returns the cached chip layout queried via `AMDGPU_INFO_DEV_INFO` when
++    /// the render node was open, or `None` if it has not been opened yet.
++    pub fn chip_layout(&self) -> Option<ChipLayout> {
++        let (lock, _) = &*self.shared;
++        lock.lock().unwrap_or_else(|e| e.into_inner()).chip_layout
++    }
++
++    /// Scans `/proc` for programs using the currently selected GPU slot, computes
++    /// per-process graphics/compute percentages against the previous call, and
++    /// feeds the active-program signal back into the GFXOFF gate.
++    pub fn list_programs(&self) -> Result<Vec<GpuProcess>, String> {
++        self.list_programs_from(Path::new("/proc"))
++    }
++
++    /// Same as [`Self::list_programs`], reading from an injected procfs root.
++    pub fn list_programs_from(&self, proc_root: &Path) -> Result<Vec<GpuProcess>, String> {
++        let (slot, now_ms) = {
++            let (lock, _) = &*self.shared;
++            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
++            let slot = guard
++                .active_card
++                .as_ref()
++                .map(|c| c.slot.clone())
++                .or_else(|| guard.selected_slot.clone());
++            (slot, guard.clock.now_ms())
++        };
++        let Some(slot) = slot else {
++            return Ok(Vec::new());
++        };
++        let processes = {
++            let mut tracker = self
++                .process_tracker
++                .lock()
++                .unwrap_or_else(|e| e.into_inner());
++            tracker.sample_slot(proc_root, &slot, now_ms)?
++        };
++        let mut by_slot = std::collections::HashMap::with_capacity(1);
++        by_slot.insert(slot, processes.clone());
++        let active = fdinfo::active_slots(&by_slot, ACTIVE_BUSY_THRESHOLD as f64);
++        self.update_fdinfo_activity(active);
++        Ok(processes)
++    }
++
+@@ -2139,0 +2235 @@
++                guard.chip_layout = engine.chip_layout;
+@@ -2172 +2268 @@
+-// HTTP routes: /api/gpu/live, /api/gpu/observer, /api/gpu/log
++// Control state and slot validation
+@@ -2175 +2271 @@
+-/// Reply returned by `POST /api/gpu/observer`.
++/// Reply returned after changing the observer mode.
+@@ -2183,41 +2278,0 @@
+-/// Reply returned by `POST /api/gpu/log`.
+-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+-pub struct LogReply {
+-    pub logging: LoggingStatus,
+-}
+-
+-#[derive(Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct ObserverModeRequest {
+-    mode: ObserverMode,
+-    #[serde(default)]
+-    slot: Option<String>,
+-}
+-
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+-#[serde(rename_all = "snake_case")]
+-enum LogAction {
+-    Start,
+-    Stop,
+-}
+-
+-#[derive(Deserialize)]
+-#[serde(deny_unknown_fields)]
+-struct LogRequest {
+-    action: LogAction,
+-    #[serde(default)]
+-    slot: Option<String>,
+-}
+-
+-#[derive(Serialize)]
+-struct ErrorBody {
+-    error: String,
+-}
+-
+-/// Parsed query parameters for `GET /api/gpu/live`.
+-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+-pub struct LiveQuery {
+-    pub slot: Option<String>,
+-    pub after: Option<u64>,
+-}
+-
+@@ -2238,211 +2292,0 @@
+-fn hex_val(b: u8) -> Option<u8> {
+-    match b {
+-        b'0'..=b'9' => Some(b - b'0'),
+-        b'a'..=b'f' => Some(b - b'a' + 10),
+-        b'A'..=b'F' => Some(b - b'A' + 10),
+-        _ => None,
+-    }
+-}
+-
+-fn percent_decode(input: &str) -> Result<String, &'static str> {
+-    let bytes = input.as_bytes();
+-    let mut out = Vec::with_capacity(bytes.len());
+-    let mut i = 0;
+-    while i < bytes.len() {
+-        if bytes[i] == b'%' {
+-            if i + 2 >= bytes.len() {
+-                return Err("malformed percent-encoding in query parameter");
+-            }
+-            let hi =
+-                hex_val(bytes[i + 1]).ok_or("malformed percent-encoding in query parameter")?;
+-            let lo =
+-                hex_val(bytes[i + 2]).ok_or("malformed percent-encoding in query parameter")?;
+-            out.push((hi << 4) | lo);
+-            i += 3;
+-        } else {
+-            out.push(bytes[i]);
+-            i += 1;
+-        }
+-    }
+-    String::from_utf8(out).map_err(|_| "query parameter is not valid UTF-8")
+-}
+-
+-/// Strictly validates query parameters for `GET /api/gpu/live`.
+-/// Unknown or duplicate keys and malformed `slot`/`after` values are rejected.
+-pub fn parse_live_query(query: Option<&str>) -> Result<LiveQuery, String> {
+-    let Some(query) = query else {
+-        return Ok(LiveQuery::default());
+-    };
+-    if query.is_empty() {
+-        return Ok(LiveQuery::default());
+-    }
+-    let mut out = LiveQuery::default();
+-    for pair in query.split('&') {
+-        if pair.is_empty() {
+-            return Err("empty query parameter".to_string());
+-        }
+-        let Some((key, raw_val)) = pair.split_once('=') else {
+-            return Err(format!("query parameter '{pair}' is missing a value"));
+-        };
+-        let val = percent_decode(raw_val).map_err(str::to_string)?;
+-        match key {
+-            "slot" => {
+-                if out.slot.is_some() {
+-                    return Err("duplicate 'slot' query parameter".to_string());
+-                }
+-                if !is_valid_slot(&val) {
+-                    return Err("invalid 'slot' query parameter".to_string());
+-                }
+-                out.slot = Some(val);
+-            }
+-            "after" => {
+-                if out.after.is_some() {
+-                    return Err("duplicate 'after' query parameter".to_string());
+-                }
+-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+-                    return Err("invalid 'after' query parameter".to_string());
+-                }
+-                let seq: u64 = val
+-                    .parse()
+-                    .map_err(|_| "invalid 'after' query parameter".to_string())?;
+-                out.after = Some(seq);
+-            }
+-            other => {
+-                return Err(format!("unknown query parameter '{other}'"));
+-            }
+-        }
+-    }
+-    Ok(out)
+-}
+-
+-fn json_ok<T: Serialize>(body: T) -> Response {
+-    (
+-        StatusCode::OK,
+-        [(header::CACHE_CONTROL, "no-store")],
+-        Json(body),
+-    )
+-        .into_response()
+-}
+-
+-fn json_err(status: StatusCode, error: impl Into<String>) -> Response {
+-    (
+-        status,
+-        [(header::CACHE_CONTROL, "no-store")],
+-        Json(ErrorBody {
+-            error: error.into(),
+-        }),
+-    )
+-        .into_response()
+-}
+-
+-fn guard_local_post(peer: IpAddr, headers: &HeaderMap, subject: &str) -> Option<Response> {
+-    let rejection = audio_switch::verify_local_json_post(peer, headers).err()?;
+-    Some(match rejection {
+-        LocalPostRejection::NonLoopbackPeer => json_err(
+-            StatusCode::FORBIDDEN,
+-            format!("Only this computer can change the {subject}."),
+-        ),
+-        LocalPostRejection::CrossOrigin => json_err(
+-            StatusCode::FORBIDDEN,
+-            format!("Another site cannot change the {subject}."),
+-        ),
+-        LocalPostRejection::NonLoopbackHost => json_err(
+-            StatusCode::FORBIDDEN,
+-            format!("Only a page on this computer can change the {subject}."),
+-        ),
+-        LocalPostRejection::NotJson => json_err(
+-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+-            format!("The {subject} only accepts JSON."),
+-        ),
+-    })
+-}
+-
+-/// Mounts `/api/gpu/live`, `/api/gpu/observer`, and `/api/gpu/log`.
+-pub fn routes(observer: Arc<GpuObserver>) -> Router {
+-    Router::new()
+-        .route("/api/gpu/live", get(get_live_route))
+-        .route("/api/gpu/observer", post(post_observer_route))
+-        .route("/api/gpu/log", post(post_log_route))
+-        .layer(DefaultBodyLimit::max(512))
+-        .with_state(observer)
+-}
+-
+-async fn get_live_route(
+-    State(observer): State<Arc<GpuObserver>>,
+-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+-    uri: Uri,
+-) -> Response {
+-    let query = match parse_live_query(uri.query()) {
+-        Ok(q) => q,
+-        Err(message) => return json_err(StatusCode::BAD_REQUEST, message),
+-    };
+-    let controllable = audio_switch::peer_may_control(peer.ip());
+-    let reply = observer.get_live(query.slot.as_deref(), query.after, controllable);
+-    json_ok(reply)
+-}
+-
+-async fn post_observer_route(
+-    State(observer): State<Arc<GpuObserver>>,
+-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+-    headers: HeaderMap,
+-    body: Bytes,
+-) -> Response {
+-    if let Some(response) = guard_local_post(peer.ip(), &headers, "GPU observer") {
+-        return response;
+-    }
+-    let req: ObserverModeRequest = match serde_json::from_slice(&body) {
+-        Ok(r) => r,
+-        Err(_) => {
+-            return json_err(
+-                StatusCode::UNPROCESSABLE_ENTITY,
+-                "The GPU observer could not read that request.",
+-            );
+-        }
+-    };
+-    if let Some(ref slot) = req.slot
+-        && !is_valid_slot(slot)
+-    {
+-        return json_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid GPU slot.");
+-    }
+-    let state = observer.set_mode_state(req.mode, req.slot);
+-    json_ok(state)
+-}
+-
+-async fn post_log_route(
+-    State(observer): State<Arc<GpuObserver>>,
+-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+-    headers: HeaderMap,
+-    body: Bytes,
+-) -> Response {
+-    if let Some(response) = guard_local_post(peer.ip(), &headers, "GPU log") {
+-        return response;
+-    }
+-    let req: LogRequest = match serde_json::from_slice(&body) {
+-        Ok(r) => r,
+-        Err(_) => {
+-            return json_err(
+-                StatusCode::UNPROCESSABLE_ENTITY,
+-                "The GPU log control could not read that request.",
+-            );
+-        }
+-    };
+-    if let Some(ref slot) = req.slot
+-        && !is_valid_slot(slot)
+-    {
+-        return json_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid GPU slot.");
+-    }
+-    match req.action {
+-        LogAction::Start => match observer.start_logging(req.slot) {
+-            Ok(logging) => json_ok(LogReply { logging }),
+-            Err(LogError::AlreadyRecording) => {
+-                json_err(StatusCode::CONFLICT, LogError::AlreadyRecording.to_string())
+-            }
+-            Err(LogError::CapExceeded(msg)) => json_err(StatusCode::INSUFFICIENT_STORAGE, msg),
+-            Err(LogError::Io(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
+-        },
+-        LogAction::Stop => json_ok(LogReply {
+-            logging: observer.stop_logging(),
+-        }),
+-    }
+-}
+-
+@@ -2452 +2296 @@
+-    use crate::energy::fixed_offset;
++    use crate::clock::fixed_offset;
+@@ -2488,0 +2333 @@
++        dev_info_reads: Arc<AtomicUsize>,
+@@ -2493,0 +2339 @@
++        dev_info: Arc<Mutex<Option<ChipLayout>>>,
+@@ -2529,0 +2376,17 @@
++        fn read_dev_info(&mut self) -> Result<ChipLayout, MmrError> {
++            self.counts.dev_info_reads.fetch_add(1, Ordering::SeqCst);
++            assert!(
++                *self.counts.is_open.lock().unwrap(),
++                "DEV_INFO must only be queried while the render node is open"
++            );
++            self.counts
++                .dev_info
++                .lock()
++                .unwrap()
++                .ok_or_else(|| MmrError {
++                    raw_os_error: Some(libc::ENOSYS),
++                    message: "no fixture dev_info".to_string(),
++                    public_message: "no fixture dev_info".to_string(),
++                })
++        }
++
+@@ -3515 +3378 @@
+-    // HTTP route and security tests (Slice 3)
++    // 5. Core API and DEV_INFO gating tests
+@@ -3518,30 +3380,0 @@
+-    #[test]
+-    fn parse_live_query_validates_params_strictly() {
+-        assert_eq!(parse_live_query(None).unwrap(), LiveQuery::default());
+-        assert_eq!(parse_live_query(Some("")).unwrap(), LiveQuery::default());
+-        assert_eq!(
+-            parse_live_query(Some("slot=0000:03:00.0&after=42")).unwrap(),
+-            LiveQuery {
+-                slot: Some("0000:03:00.0".into()),
+-                after: Some(42),
+-            }
+-        );
+-        // JS encodeURIComponent encodes ':' as %3A.
+-        assert_eq!(
+-            parse_live_query(Some("slot=0000%3A03%3A00.0"))
+-                .unwrap()
+-                .slot,
+-            Some("0000:03:00.0".into())
+-        );
+-        assert!(parse_live_query(Some("unknown=1")).is_err());
+-        assert!(parse_live_query(Some("after=1&after=2")).is_err());
+-        assert!(parse_live_query(Some("slot=0000:03:00.0&slot=0000:7c:00.0")).is_err());
+-        assert!(parse_live_query(Some("after=-1")).is_err());
+-        assert!(parse_live_query(Some("after=abc")).is_err());
+-        assert!(parse_live_query(Some("after=")).is_err());
+-        assert!(parse_live_query(Some("slot=")).is_err());
+-        assert!(parse_live_query(Some("slot=../etc/passwd")).is_err());
+-        assert!(parse_live_query(Some("slot=0000%ZZ03")).is_err());
+-        assert!(parse_live_query(Some("slot")).is_err());
+-    }
+-
+@@ -3574,24 +3407,16 @@
+-    async fn call_route(
+-        router: &Router,
+-        peer: SocketAddr,
+-        request: axum::http::Request<axum::body::Body>,
+-    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+-        use axum::extract::connect_info::MockConnectInfo;
+-        use tower::ServiceExt;
+-
+-        let app = router.clone().layer(MockConnectInfo(peer));
+-        let response = app.oneshot(request).await.unwrap();
+-        let status = response.status();
+-        let headers = response.headers().clone();
+-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+-            .await
+-            .unwrap();
+-        let json: serde_json::Value =
+-            serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({}));
+-        (status, headers, json)
+-    }
+-
+-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+-    async fn live_route_serves_loopback_and_sanitizes_tailnet() {
+-        let dir = scratch_dir("route-live-sanitize");
+-        let (observer, mmr_counts, sysfs_state) = test_route_observer(
++    #[test]
++    fn dev_info_is_queried_only_while_open_and_cached_across_close() {
++        let dir = scratch_dir("dev-info-gate");
++        let clock = ScriptedClock::new(10_000);
++        let (sysfs, sysfs_state) = FakeSysfsBackend::gfx12();
++        let (mmr, counts) = FakeMmrBackend::new();
++        let rx9070xt = ChipLayout {
++            num_shader_engines: 4,
++            num_shader_arrays_per_engine: 2,
++            cu_active_number: 64,
++            num_rb_pipes: 16,
++            gl2c_cache_size: 8 * 1024 * 1024,
++            mall_size: 64 * 1024 * 1024,
++        };
++        *counts.dev_info.lock().unwrap() = Some(rx9070xt);
++        let logger = CsvLogger::with_caps_and_clock(
+@@ -3600,0 +3426 @@
++            Box::new(fixed_offset(0)),
+@@ -3602,11 +3428 @@
+-        // Trigger an MMR open error containing a local /dev/dri path so we can verify
+-        // Tailnet viewers receive only the sanitized public message.
+-        *sysfs_state.telemetry.lock().unwrap() = BoardTelemetry {
+-            gpu_busy_percent: Some(50),
+-            ..Default::default()
+-        };
+-        *mmr_counts.fail_open.lock().unwrap() = Some(MmrError {
+-            raw_os_error: Some(libc::EACCES),
+-            message: "permission denied opening /dev/dri/renderD128".into(),
+-            public_message: "GPU register reader lacks render-node permission".into(),
+-        });
++        let mut engine = ObserverEngine::new(Box::new(sysfs), Box::new(mmr), clock.clone(), logger);
+@@ -3614,16 +3430,5 @@
+-        let router = routes(Arc::clone(&observer));
+-        let local: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+-        let tailnet: SocketAddr = "100.64.0.5:41001".parse().unwrap();
+-
+-        // Start a CSV log so `logging.path` is populated on loopback.
+-        observer.start_logging(None).unwrap();
+-
+-        // Wake the worker and wait briefly for at least one frame to land.
+-        let req = axum::http::Request::builder()
+-            .method("GET")
+-            .uri("/api/gpu/live")
+-            .header("host", "127.0.0.1:8096")
+-            .body(axum::body::Body::empty())
+-            .unwrap();
+-        let (st, hdrs, _) = call_route(&router, local, req).await;
+-        assert_eq!(st, StatusCode::OK);
++        // Idle in Auto mode: never opens and never queries DEV_INFO.
++        engine.touch_viewer(None, clock.now_ms());
++        let _ = engine.tick(false).unwrap();
++        assert_eq!(counts.opens.load(Ordering::SeqCst), 0);
++        assert_eq!(counts.dev_info_reads.load(Ordering::SeqCst), 0);
+@@ -3631,3 +3436,4 @@
+-            hdrs.get(header::CACHE_CONTROL)
+-                .and_then(|v| v.to_str().ok()),
+-            Some("no-store")
++            engine
++                .build_live_response(None, true, clock.now_ms())
++                .chip_layout,
++            None
+@@ -3636,25 +3442,12 @@
+-        let mut local_body = serde_json::json!({});
+-        for _ in 0..30 {
+-            let req = axum::http::Request::builder()
+-                .method("GET")
+-                .uri("/api/gpu/live")
+-                .header("host", "127.0.0.1:8096")
+-                .body(axum::body::Body::empty())
+-                .unwrap();
+-            let (st, _, body) = call_route(&router, local, req).await;
+-            assert_eq!(st, StatusCode::OK);
+-            if body["frames"].as_array().is_some_and(|a| !a.is_empty()) {
+-                local_body = body;
+-                break;
+-            }
+-            tokio::time::sleep(Duration::from_millis(20)).await;
+-        }
+-        assert_eq!(local_body["schema_version"], 1);
+-        assert_eq!(local_body["controllable"], true);
+-        assert!(local_body["logging"]["path"].is_string());
+-        assert!(local_body["logging"]["filename"].is_string());
+-        assert!(
+-            local_body["frames"][0]["mmr_note"]
+-                .as_str()
+-                .unwrap_or("")
+-                .contains("/dev/dri/renderD128")
++        // Load opens the node -> DEV_INFO is queried once on the open descriptor.
++        sysfs_state.telemetry.lock().unwrap().gpu_busy_percent = Some(20);
++        clock.advance(100);
++        engine.touch_viewer(None, clock.now_ms());
++        let _ = engine.tick(false).unwrap();
++        assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
++        assert_eq!(counts.dev_info_reads.load(Ordering::SeqCst), 1);
++        assert_eq!(
++            engine
++                .build_live_response(None, true, clock.now_ms())
++                .chip_layout,
++            Some(rx9070xt)
+@@ -3663,17 +3456,14 @@
+-        // Tailnet peer sees controllable=false, path=null, filename kept, no /dev/dri path.
+-        let req = axum::http::Request::builder()
+-            .method("GET")
+-            .uri("/api/gpu/live")
+-            .header("host", "100.64.0.5:8096")
+-            .body(axum::body::Body::empty())
+-            .unwrap();
+-        let (st, _, remote_body) = call_route(&router, tailnet, req).await;
+-        assert_eq!(st, StatusCode::OK);
+-        assert_eq!(remote_body["controllable"], false);
+-        assert!(remote_body["logging"]["path"].is_null());
+-        assert!(remote_body["logging"]["filename"].is_string());
+-        let remote_note = remote_body["frames"][0]["mmr_note"].as_str().unwrap_or("");
+-        assert!(!remote_note.contains("/dev/dri/"), "{remote_note}");
+-        assert!(
+-            remote_note.contains("render-node permission"),
+-            "{remote_note}"
++        // Gate closes after hold-off and later reopens: layout stays cached, no extra query.
++        sysfs_state.telemetry.lock().unwrap().gpu_busy_percent = Some(0);
++        clock.advance(100);
++        engine.touch_viewer(None, clock.now_ms());
++        let _ = engine.tick(false).unwrap();
++        clock.advance(HOLD_OFF_MS);
++        engine.touch_viewer(None, clock.now_ms());
++        let _ = engine.tick(false).unwrap();
++        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
++        assert_eq!(
++            engine
++                .build_live_response(None, true, clock.now_ms())
++                .chip_layout,
++            Some(rx9070xt)
+@@ -3682,10 +3472,6 @@
+-        // Unknown query parameter -> 400 JSON.
+-        let req = axum::http::Request::builder()
+-            .method("GET")
+-            .uri("/api/gpu/live?bogus=1")
+-            .header("host", "127.0.0.1:8096")
+-            .body(axum::body::Body::empty())
+-            .unwrap();
+-        let (st, _, err_body) = call_route(&router, local, req).await;
+-        assert_eq!(st, StatusCode::BAD_REQUEST);
+-        assert!(err_body["error"].is_string());
++        sysfs_state.telemetry.lock().unwrap().gpu_busy_percent = Some(25);
++        clock.advance(100);
++        engine.touch_viewer(None, clock.now_ms());
++        let _ = engine.tick(false).unwrap();
++        assert_eq!(counts.opens.load(Ordering::SeqCst), 2);
++        assert_eq!(counts.dev_info_reads.load(Ordering::SeqCst), 1);
+@@ -3693 +3479,8 @@
+-        observer.shutdown();
++        // Switching slots clears the cached layout.
++        engine.set_mode(ObserverMode::Auto, Some("0000:04:00.0".to_string()));
++        assert_eq!(
++            engine
++                .build_live_response(None, true, clock.now_ms())
++                .chip_layout,
++            None
++        );
+@@ -3697,5 +3490,23 @@
+-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+-    async fn post_observer_and_log_enforce_local_only_security_rules() {
+-        let dir = scratch_dir("route-post-security");
+-        let (observer, _, _) = test_route_observer(
+-            dir.clone(),
++    #[test]
++    fn public_api_controls_mode_logging_chip_layout_and_programs() {
++        use std::os::unix::fs::symlink;
++
++        let dir = scratch_dir("public-api");
++        let proc_root = dir.join("proc");
++        fs::create_dir_all(&proc_root).unwrap();
++
++        let (sysfs, _) = FakeSysfsBackend::gfx12();
++        let (mmr, counts) = FakeMmrBackend::new();
++        let layout = ChipLayout {
++            num_shader_engines: 4,
++            num_shader_arrays_per_engine: 2,
++            cu_active_number: 64,
++            num_rb_pipes: 16,
++            gl2c_cache_size: 8 * 1024 * 1024,
++            mall_size: 64 * 1024 * 1024,
++        };
++        *counts.dev_info.lock().unwrap() = Some(layout);
++
++        let clock = ScriptedClock::new(10_000);
++        let logger = CsvLogger::with_caps_and_clock(
++            dir.join("logs"),
+@@ -3703,0 +3515 @@
++            Box::new(fixed_offset(0)),
+@@ -3705,4 +3517,8 @@
+-        let router = routes(Arc::clone(&observer));
+-        let local: SocketAddr = "127.0.0.1:42000".parse().unwrap();
+-        let tailnet: SocketAddr = "100.64.0.5:42001".parse().unwrap();
+-        let mapped_v6: SocketAddr = "[::ffff:127.0.0.1]:42002".parse().unwrap();
++        let observer = GpuObserver::spawn_with_backends(
++            Box::new(sysfs),
++            Box::new(mmr),
++            clock.clone(),
++            logger,
++            10,
++        )
++        .unwrap();
+@@ -3710,122 +3526,4 @@
+-        let cases = [
+-            // Non-loopback peers
+-            (
+-                "tailnet peer",
+-                tailnet,
+-                Some("127.0.0.1:8096"),
+-                Some("same-origin"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            (
+-                "ipv4-mapped ipv6 peer",
+-                mapped_v6,
+-                Some("127.0.0.1:8096"),
+-                Some("same-origin"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            // Wrong or missing Host
+-            (
+-                "tailnet host",
+-                local,
+-                Some("100.64.0.5:8096"),
+-                Some("same-origin"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            (
+-                "foreign host",
+-                local,
+-                Some("evil.example:8096"),
+-                Some("same-origin"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            (
+-                "missing host",
+-                local,
+-                None,
+-                Some("same-origin"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            // Cross-origin Sec-Fetch-Site or Origin
+-            (
+-                "cross-site fetch",
+-                local,
+-                Some("127.0.0.1:8096"),
+-                Some("cross-site"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            (
+-                "same-site fetch",
+-                local,
+-                Some("127.0.0.1:8096"),
+-                Some("same-site"),
+-                None,
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            (
+-                "foreign origin",
+-                local,
+-                Some("127.0.0.1:8096"),
+-                None,
+-                Some("http://evil.example"),
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            (
+-                "null origin",
+-                local,
+-                Some("127.0.0.1:8096"),
+-                None,
+-                Some("null"),
+-                "application/json",
+-                StatusCode::FORBIDDEN,
+-            ),
+-            // Non-JSON content-type
+-            (
+-                "text/plain",
+-                local,
+-                Some("127.0.0.1:8096"),
+-                Some("same-origin"),
+-                None,
+-                "text/plain",
+-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+-            ),
+-        ];
+-
+-        for (label, peer, host, sfs, origin, ctype, expected) in &cases {
+-            for (path, payload) in [
+-                ("/api/gpu/observer", r#"{"mode":"force_on"}"#),
+-                ("/api/gpu/log", r#"{"action":"start"}"#),
+-            ] {
+-                let mut builder = axum::http::Request::builder()
+-                    .method("POST")
+-                    .uri(path)
+-                    .header("content-type", *ctype);
+-                if let Some(h) = host {
+-                    builder = builder.header("host", *h);
+-                }
+-                if let Some(s) = sfs {
+-                    builder = builder.header("sec-fetch-site", *s);
+-                }
+-                if let Some(o) = origin {
+-                    builder = builder.header("origin", *o);
+-                }
+-                let req = builder
+-                    .body(axum::body::Body::from(payload.to_string()))
+-                    .unwrap();
+-                let (st, _, body) = call_route(&router, *peer, req).await;
+-                assert_eq!(st, *expected, "case {label} on {path} got {st} ({body})");
+-            }
+-        }
++        assert_eq!(observer.mode(), ObserverMode::Auto);
++        assert!(!observer.logging_status().active);
++        assert_eq!(observer.chip_layout(), None);
++        assert!(observer.list_programs_from(&proc_root).unwrap().is_empty());
+@@ -3833,31 +3531,4 @@
+-        // Verify none of the refused requests mutated state.
+-        let check_req = axum::http::Request::builder()
+-            .method("GET")
+-            .uri("/api/gpu/live")
+-            .header("host", "127.0.0.1:8096")
+-            .body(axum::body::Body::empty())
+-            .unwrap();
+-        let (_, _, live) = call_route(&router, local, check_req).await;
+-        assert_eq!(live["mode"], "auto");
+-        assert_eq!(live["logging"]["active"], false);
+-
+-        // Unknown fields and invalid values return 422.
+-        for (path, payload) in [
+-            ("/api/gpu/observer", r#"{"mode":"auto","extra":1}"#),
+-            ("/api/gpu/observer", r#"{"mode":"bogus"}"#),
+-            ("/api/gpu/observer", r#"{"mode":"auto","slot":"../bad"}"#),
+-            ("/api/gpu/log", r#"{"action":"start","extra":1}"#),
+-            ("/api/gpu/log", r#"{"action":"pause"}"#),
+-            ("/api/gpu/log", r#"{"action":"start","slot":"../bad"}"#),
+-        ] {
+-            let req = axum::http::Request::builder()
+-                .method("POST")
+-                .uri(path)
+-                .header("host", "127.0.0.1:8096")
+-                .header("sec-fetch-site", "same-origin")
+-                .header("content-type", "application/json")
+-                .body(axum::body::Body::from(payload.to_string()))
+-                .unwrap();
+-            let (st, _, _) = call_route(&router, local, req).await;
+-            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{path} {payload}");
+-        }
++        // Start a recording and switch to ForceOn so the worker opens the node once.
++        let started = observer.start_logging(None).unwrap();
++        assert!(started.active);
++        assert!(observer.logging_status().active);
+@@ -3865,17 +3536,8 @@
+-        // Valid loopback POST /api/gpu/observer updates mode cleanly.
+-        for (mode_str, expected) in [("force_on", "force_on"), ("off", "off"), ("auto", "auto")] {
+-            let req = axum::http::Request::builder()
+-                .method("POST")
+-                .uri("/api/gpu/observer")
+-                .header("host", "localhost:8096")
+-                .header("origin", "http://localhost:8096")
+-                .header("sec-fetch-site", "same-origin")
+-                .header("content-type", "application/json; charset=utf-8")
+-                .body(axum::body::Body::from(format!(
+-                    r#"{{"mode":"{mode_str}"}}"#
+-                )))
+-                .unwrap();
+-            let (st, _, body) = call_route(&router, local, req).await;
+-            assert_eq!(st, StatusCode::OK);
+-            assert_eq!(body["mode"], expected);
+-            assert_eq!(body["controllable"], true);
++        let ctrl = observer.set_mode_state(ObserverMode::ForceOn, None);
++        assert_eq!(ctrl.mode, ObserverMode::ForceOn);
++        assert_eq!(observer.mode(), ObserverMode::ForceOn);
++
++        let deadline = std::time::Instant::now() + Duration::from_secs(2);
++        while observer.chip_layout().is_none() && std::time::Instant::now() < deadline {
++            let _ = observer.get_live(None, None, true);
++            thread::sleep(Duration::from_millis(10));
+@@ -3882,0 +3545,5 @@
++        assert_eq!(observer.chip_layout(), Some(layout));
++        assert_eq!(
++            observer.get_live(None, None, true).chip_layout,
++            Some(layout)
++        );
+@@ -3884,27 +3551,20 @@
+-        // Valid loopback POST /api/gpu/log: start -> 200, double start -> 409, stop -> 200, double stop -> 200.
+-        let post_log = |payload: &str| {
+-            axum::http::Request::builder()
+-                .method("POST")
+-                .uri("/api/gpu/log")
+-                .header("host", "127.0.0.1:8096")
+-                .header("sec-fetch-site", "same-origin")
+-                .header("content-type", "application/json")
+-                .body(axum::body::Body::from(payload.to_string()))
+-                .unwrap()
+-        };
+-        let (st, _, body) = call_route(&router, local, post_log(r#"{"action":"start"}"#)).await;
+-        assert_eq!(st, StatusCode::OK);
+-        assert_eq!(body["logging"]["active"], true);
+-        assert!(body["logging"]["filename"].is_string());
+-
+-        let (st, _, body) = call_route(&router, local, post_log(r#"{"action":"start"}"#)).await;
+-        assert_eq!(st, StatusCode::CONFLICT);
+-        assert_eq!(body["error"], "A GPU log is already recording.");
+-
+-        let (st, _, body) = call_route(&router, local, post_log(r#"{"action":"stop"}"#)).await;
+-        assert_eq!(st, StatusCode::OK);
+-        assert_eq!(body["logging"]["active"], false);
+-
+-        let (st, _, body) = call_route(&router, local, post_log(r#"{"action":"stop"}"#)).await;
+-        assert_eq!(st, StatusCode::OK);
+-        assert_eq!(body["logging"]["active"], false);
++        // Switch to Off and stop recording so the worker goes dormant and does
++        // not advance ScriptedClock via MMR inner sleeps during the fdinfo check.
++        let _ = observer.set_mode(ObserverMode::Off, None);
++        let stopped = observer.stop_logging();
++        assert!(!stopped.active);
++        assert!(!observer.logging_status().active);
++        clock.advance(VIEWER_LEASE_MS + 100);
++        thread::sleep(Duration::from_millis(30));
++
++        // Two fdinfo samples compute engine share and feed active slots to the gate.
++        let pid_dir = proc_root.join("777");
++        fs::create_dir_all(pid_dir.join("fd")).unwrap();
++        fs::create_dir_all(pid_dir.join("fdinfo")).unwrap();
++        fs::write(pid_dir.join("comm"), "render-app\n").unwrap();
++        symlink("/dev/dri/renderD128", pid_dir.join("fd/3")).unwrap();
++        fs::write(
++            pid_dir.join("fdinfo/3"),
++            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t9\ndrm-resident-vram:\t8192 KiB\ndrm-engine-gfx:\t100000000 ns\n",
++        )
++        .unwrap();
+@@ -3912,3 +3572,4 @@
+-        observer.shutdown();
+-        let _ = fs::remove_dir_all(&dir);
+-    }
++        let p1 = observer.list_programs_from(&proc_root).unwrap();
++        assert_eq!(p1.len(), 1);
++        assert_eq!(p1[0].name, "render-app");
++        assert_eq!(p1[0].gfx.state, fdinfo::RateState::Pending);
+@@ -3916,19 +3577,28 @@
+-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+-    async fn post_log_returns_507_when_size_cap_cannot_fit_header() {
+-        let dir = scratch_dir("route-log-cap-507");
+-        // Tiny cap smaller than the CSV header triggers LogError::CapExceeded -> 507.
+-        let (observer, _, _) = test_route_observer(dir.clone(), 16, 16);
+-        let router = routes(Arc::clone(&observer));
+-        let local: SocketAddr = "127.0.0.1:42010".parse().unwrap();
+-
+-        let req = axum::http::Request::builder()
+-            .method("POST")
+-            .uri("/api/gpu/log")
+-            .header("host", "127.0.0.1:8096")
+-            .header("sec-fetch-site", "same-origin")
+-            .header("content-type", "application/json")
+-            .body(axum::body::Body::from(r#"{"action":"start"}"#))
+-            .unwrap();
+-        let (st, _, body) = call_route(&router, local, req).await;
+-        assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE);
+-        assert!(body["error"].is_string());
++        clock.advance(1_000);
++        fs::write(
++            pid_dir.join("fdinfo/3"),
++            "drm-driver:\tamdgpu\ndrm-pdev:\t0000:03:00.0\ndrm-client-id:\t9\ndrm-resident-vram:\t8192 KiB\ndrm-engine-gfx:\t300000000 ns\n",
++        )
++        .unwrap();
++        let p2 = observer.list_programs_from(&proc_root).unwrap();
++        assert_eq!(p2[0].gfx.state, fdinfo::RateState::Ok);
++        assert!((p2[0].gfx.percent.unwrap() - 20.0).abs() < 1e-6);
++
++        // Switching back to Auto with 0% sysfs busy still opens the gate because
++        // list_programs_from fed the active slot signal (>= 5% gfx).
++        let opens_before = counts.opens.load(Ordering::SeqCst);
++        let _ = observer.set_mode(ObserverMode::Auto, None);
++        let deadline = std::time::Instant::now() + Duration::from_secs(2);
++        while counts.opens.load(Ordering::SeqCst) <= opens_before
++            && std::time::Instant::now() < deadline
++        {
++            let _ = observer.get_live(None, None, true);
++            thread::sleep(Duration::from_millis(10));
++        }
++        assert!(counts.opens.load(Ordering::SeqCst) > opens_before);
++
++        assert!(is_valid_slot("0000:03:00.0"));
++        assert!(!is_valid_slot("../bad"));
++        if let Some(d) = default_log_dir() {
++            assert!(d.ends_with("gpu-observer/gpu-logs"));
++        }

@@ -1,0 +1,260 @@
+--- dashboard@ecb1101:src/gpu_mmr.rs
++++ observer-core:crates/observer-core/src/gpu_mmr.rs
+@@ -7 +7,2 @@
+-//! across a closed 9-register GFX12 allowlist.
++//! across a closed 9-register GFX12 allowlist, or `AMDGPU_INFO_DEV_INFO`
++//! (`0x16`) for read-only chip layout while the render node is already open.
+@@ -12 +13 @@
+-//! - `/usr/include/drm/amdgpu_drm.h:46,68,1185,1265-1268,1300-1332`:
++//! - `/usr/include/drm/amdgpu_drm.h:46,68,1185-1187,1265-1268,1300-1332,1433-1542`:
+@@ -14 +15,2 @@
+-//!   `struct drm_amdgpu_info` (32 bytes), broadcast SE/SH mask `0x0000_ffff`.
++//!   `AMDGPU_INFO_DEV_INFO = 0x16`, `struct drm_amdgpu_info` (32 bytes),
++//!   `struct drm_amdgpu_info_device` (440 bytes), broadcast SE/SH mask `0x0000_ffff`.
+@@ -25 +27 @@
+-use std::mem::size_of;
++use std::mem::{offset_of, size_of};
+@@ -29 +31 @@
+-use serde::Serialize;
++use serde::{Deserialize, Serialize};
+@@ -37,0 +40,3 @@
++/// Query id in `/usr/include/drm/amdgpu_drm.h:1187`.
++const AMDGPU_INFO_DEV_INFO: u32 = 0x16;
++
+@@ -61,0 +67,103 @@
++/// `struct drm_amdgpu_info_device` (`/usr/include/drm/amdgpu_drm.h:1433-1542`),
++/// exact 440-byte kernel ABI layout.
++#[repr(C)]
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct DrmAmdgpuInfoDevice {
++    pub device_id: u32,
++    pub chip_rev: u32,
++    pub external_rev: u32,
++    pub pci_rev: u32,
++    pub family: u32,
++    pub num_shader_engines: u32,
++    pub num_shader_arrays_per_engine: u32,
++    pub gpu_counter_freq: u32,
++    pub max_engine_clock: u64,
++    pub max_memory_clock: u64,
++    pub cu_active_number: u32,
++    pub cu_ao_mask: u32,
++    pub cu_bitmap: [[u32; 4]; 4],
++    pub enabled_rb_pipes_mask: u32,
++    pub num_rb_pipes: u32,
++    pub num_hw_gfx_contexts: u32,
++    pub pcie_gen: u32,
++    pub ids_flags: u64,
++    pub virtual_address_offset: u64,
++    pub virtual_address_max: u64,
++    pub virtual_address_alignment: u32,
++    pub pte_fragment_size: u32,
++    pub gart_page_size: u32,
++    pub ce_ram_size: u32,
++    pub vram_type: u32,
++    pub vram_bit_width: u32,
++    pub vce_harvest_config: u32,
++    pub gc_double_offchip_lds_buf: u32,
++    pub prim_buf_gpu_addr: u64,
++    pub pos_buf_gpu_addr: u64,
++    pub cntl_sb_buf_gpu_addr: u64,
++    pub param_buf_gpu_addr: u64,
++    pub prim_buf_size: u32,
++    pub pos_buf_size: u32,
++    pub cntl_sb_buf_size: u32,
++    pub param_buf_size: u32,
++    pub wave_front_size: u32,
++    pub num_shader_visible_vgprs: u32,
++    pub num_cu_per_sh: u32,
++    pub num_tcc_blocks: u32,
++    pub gs_vgt_table_depth: u32,
++    pub gs_prim_buffer_depth: u32,
++    pub max_gs_waves_per_vgt: u32,
++    pub pcie_num_lanes: u32,
++    pub cu_ao_bitmap: [[u32; 4]; 4],
++    pub high_va_offset: u64,
++    pub high_va_max: u64,
++    pub pa_sc_tile_steering_override: u32,
++    pub pad: u32,
++    pub tcc_disabled_mask: u64,
++    pub min_engine_clock: u64,
++    pub min_memory_clock: u64,
++    pub tcp_cache_size: u32,
++    pub num_sqc_per_wgp: u32,
++    pub sqc_data_cache_size: u32,
++    pub sqc_inst_cache_size: u32,
++    pub gl1c_cache_size: u32,
++    pub gl2c_cache_size: u32,
++    pub mall_size: u64,
++    pub enabled_rb_pipes_mask_hi: u32,
++    pub shadow_size: u32,
++    pub shadow_alignment: u32,
++    pub csa_size: u32,
++    pub csa_alignment: u32,
++    pub userq_ip_mask: u32,
++}
++
++const _: () = assert!(size_of::<DrmAmdgpuInfoDevice>() == 440);
++const _: () = assert!(offset_of!(DrmAmdgpuInfoDevice, num_shader_engines) == 20);
++const _: () = assert!(offset_of!(DrmAmdgpuInfoDevice, num_shader_arrays_per_engine) == 24);
++const _: () = assert!(offset_of!(DrmAmdgpuInfoDevice, cu_active_number) == 48);
++const _: () = assert!(offset_of!(DrmAmdgpuInfoDevice, num_rb_pipes) == 124);
++const _: () = assert!(offset_of!(DrmAmdgpuInfoDevice, gl2c_cache_size) == 404);
++const _: () = assert!(offset_of!(DrmAmdgpuInfoDevice, mall_size) == 408);
++
++/// Read-only chip topology reported by `AMDGPU_INFO_DEV_INFO`.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct ChipLayout {
++    pub num_shader_engines: u32,
++    pub num_shader_arrays_per_engine: u32,
++    pub cu_active_number: u32,
++    pub num_rb_pipes: u32,
++    pub gl2c_cache_size: u32,
++    pub mall_size: u64,
++}
++
++/// Extracts chip layout fields from a raw `drm_amdgpu_info_device` struct.
++pub fn decode_dev_info(raw: &DrmAmdgpuInfoDevice) -> ChipLayout {
++    ChipLayout {
++        num_shader_engines: raw.num_shader_engines,
++        num_shader_arrays_per_engine: raw.num_shader_arrays_per_engine,
++        cu_active_number: raw.cu_active_number,
++        num_rb_pipes: raw.num_rb_pipes,
++        gl2c_cache_size: raw.gl2c_cache_size,
++        mall_size: raw.mall_size,
++    }
++}
++
+@@ -693,0 +802,24 @@
++
++    /// Reads read-only chip topology via `AMDGPU_INFO_DEV_INFO` on this
++    /// already-open `O_RDONLY` render node (never opens a descriptor).
++    pub fn read_dev_info(&self) -> Result<ChipLayout, MmrError> {
++        let mut raw = DrmAmdgpuInfoDevice::default();
++        let info = DrmAmdgpuInfo {
++            return_pointer: (&mut raw as *mut DrmAmdgpuInfoDevice) as u64,
++            return_size: size_of::<DrmAmdgpuInfoDevice>() as u32,
++            query: AMDGPU_INFO_DEV_INFO,
++            read_mmr_reg: ReadMmrRegPayload {
++                dword_offset: 0,
++                count: 0,
++                instance: 0,
++                flags: 0,
++            },
++        };
++        // SAFETY: info points to stack-allocated raw of exact return_size bytes
++        // and uses the read-only AMDGPU_INFO_DEV_INFO query on an open DRM FD.
++        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), DRM_IOCTL_AMDGPU_INFO, &info) };
++        if rc < 0 {
++            return Err(MmrError::from_ioctl_io(io::Error::last_os_error()));
++        }
++        Ok(decode_dev_info(&raw))
++    }
+@@ -1103 +1235 @@
+-        // must belong to the closed read-only MMR allowlist.
++        // must belong to the closed two-query read-only allowlist.
+@@ -1105 +1237,3 @@
+-            if ident.starts_with("AMDGPU_INFO_") && ident != "AMDGPU_INFO_READ_MMR_REG" {
++            if ident.starts_with("AMDGPU_INFO_")
++                && !matches!(ident, "AMDGPU_INFO_READ_MMR_REG" | "AMDGPU_INFO_DEV_INFO")
++            {
+@@ -1115,0 +1250,15 @@
++        // Every `query:` field assignment in a DrmAmdgpuInfo literal must name
++        // one of the two allowlisted queries (blocks raw numeric query ids too).
++        for line in source.lines() {
++            let trimmed = line.trim();
++            if let Some(rest) = trimmed.strip_prefix("query:") {
++                let value = rest.trim().trim_end_matches(',');
++                if !matches!(
++                    value,
++                    "u32" | "AMDGPU_INFO_READ_MMR_REG" | "AMDGPU_INFO_DEV_INFO"
++                ) {
++                    return Some(format!("disallowed ioctl query value: {value}"));
++                }
++            }
++        }
++
+@@ -1132,2 +1281,2 @@
+-        // Exactly one libc::ioctl site, passing DRM_IOCTL_AMDGPU_INFO and
+-        // iterating GFX12_ALLOWLIST.
++        // Exactly two libc::ioctl sites (MMR allowlist read + DEV_INFO read),
++        // each passing DRM_IOCTL_AMDGPU_INFO, plus the GFX12_ALLOWLIST loop.
+@@ -1138 +1287 @@
+-        if ioctl_sites.len() != 1 {
++        if ioctl_sites.len() != 2 {
+@@ -1140 +1289 @@
+-                "expected exactly 1 libc::ioctl site, found {}",
++                "expected exactly 2 libc::ioctl sites, found {}",
+@@ -1144,3 +1293,5 @@
+-        let ioctl_snippet = &source[ioctl_sites[0]..(ioctl_sites[0] + 120).min(source.len())];
+-        if !ioctl_snippet.contains("DRM_IOCTL_AMDGPU_INFO") {
+-            return Some("libc::ioctl call missing DRM_IOCTL_AMDGPU_INFO".to_string());
++        for site in ioctl_sites {
++            let ioctl_snippet = &source[site..(site + 120).min(source.len())];
++            if !ioctl_snippet.contains("DRM_IOCTL_AMDGPU_INFO") {
++                return Some("libc::ioctl call missing DRM_IOCTL_AMDGPU_INFO".to_string());
++            }
+@@ -1155,0 +1307,51 @@
++    fn decode_dev_info_extracts_chip_layout_from_fixture_struct() {
++        // RX 9070 XT values verified on 2026-11-27: 4 / 2 / 64 / 16 / 8 MiB / 64 MiB.
++        let raw = DrmAmdgpuInfoDevice {
++            device_id: 0x7550,
++            num_shader_engines: 4,
++            num_shader_arrays_per_engine: 2,
++            cu_active_number: 64,
++            num_rb_pipes: 16,
++            gl2c_cache_size: 8 * 1024 * 1024,
++            mall_size: 64 * 1024 * 1024,
++            ..Default::default()
++        };
++        assert_eq!(
++            decode_dev_info(&raw),
++            ChipLayout {
++                num_shader_engines: 4,
++                num_shader_arrays_per_engine: 2,
++                cu_active_number: 64,
++                num_rb_pipes: 16,
++                gl2c_cache_size: 8 * 1024 * 1024,
++                mall_size: 64 * 1024 * 1024,
++            }
++        );
++    }
++
++    #[test]
++    fn decode_dev_info_field_isolation_and_zero_default() {
++        assert_eq!(
++            decode_dev_info(&DrmAmdgpuInfoDevice::default()),
++            ChipLayout::default()
++        );
++        let one_se = DrmAmdgpuInfoDevice {
++            num_shader_engines: 1,
++            ..Default::default()
++        };
++        assert_eq!(decode_dev_info(&one_se).num_shader_engines, 1);
++        assert_eq!(decode_dev_info(&one_se).num_shader_arrays_per_engine, 0);
++        assert_eq!(decode_dev_info(&one_se).cu_active_number, 0);
++        assert_eq!(decode_dev_info(&one_se).num_rb_pipes, 0);
++        assert_eq!(decode_dev_info(&one_se).gl2c_cache_size, 0);
++        assert_eq!(decode_dev_info(&one_se).mall_size, 0);
++
++        let large_mall = DrmAmdgpuInfoDevice {
++            mall_size: 1u64 << 33,
++            ..Default::default()
++        };
++        assert_eq!(decode_dev_info(&large_mall).mall_size, 1u64 << 33);
++        assert_eq!(decode_dev_info(&large_mall).gl2c_cache_size, 0);
++    }
++
++    #[test]
+@@ -1198,0 +1401,8 @@
++                "AMDGPU_INFO_VRAM_GTT",
++                format!("{valid}\nconst AMDGPU_INFO_VRAM_GTT: u32 = 0x14;"),
++            ),
++            (
++                "raw numeric query id",
++                format!("{valid}\nlet _ = DrmAmdgpuInfo {{\n    query: 0x1d,\n}};"),
++            ),
++            (
+@@ -1208 +1418 @@
+-                "second ioctl",
++                "third ioctl",
