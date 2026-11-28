@@ -1,0 +1,56 @@
+--- dashboard@ecb1101:src/energy.rs+src/snapshot.rs(clock)
++++ observer-core:crates/observer-core/src/clock.rs
+@@ -1,2 +1,7 @@
+-/// Milliseconds since 1970-01-01 UTC. The page turns these into PT times.
+-pub type Millis = u64;
++//! Calendar dates, local-zone day clock, and epoch millisecond helpers.
++//!
++//! Extracted from `home-server-dashboard` (`ecb1101`): `src/energy.rs`
++//! (`Date`, `DayClock`, `ZoneClock`, `fixed_offset`, `LibcClock`) and
++//! `src/snapshot.rs` (`Millis`, `now_millis`).
++
++use std::fmt;
+@@ -4,3 +9,2 @@
+-/// Version of the `/api/snapshot` shape. Fields are only ever added at this
+-/// version; a removal or rename would bump it.
+-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
++/// Milliseconds since 1970-01-01 UTC.
++pub type Millis = u64;
+@@ -13,0 +18 @@
++
+@@ -77,7 +81,0 @@
+-    /// First day of the oldest month kept: the current month and the 12
+-    /// before it.
+-    pub fn retention_start(self) -> Self {
+-        let index = self.year * 12 + i32::from(self.month) - 1 - KEEP_MONTHS_BEFORE;
+-        Date::new(index.div_euclid(12), (index.rem_euclid(12) + 1) as u8, 1)
+-    }
+-
+@@ -218 +216,17 @@
+-    // ---- dates and clocks ----
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // 2026-11-26 12:00:00 UTC (day 20783).
++    const T0: i64 = (20_783 * 86_400 + 12 * 3600) * 1000;
++    // 2026-11-27 00:00:00 UTC.
++    const MIDNIGHT_27: i64 = 20_784 * 86_400 * 1000;
++
++    fn d(y: i32, m: u8, day: u8) -> Date {
++        Date::new(y, m, day)
++    }
++
++    fn utc() -> ZoneClock<impl Fn(i64) -> i32> {
++        fixed_offset(0)
++    }
+@@ -304 +318,7 @@
+-/// The real-zone check: run as `TZ=America/New_York cargo test energy::real_zone`.
++    #[test]
++    fn now_millis_is_nonzero() {
++        assert!(now_millis() > 0);
++    }
++}
++
++/// The real-zone check: run as `TZ=America/New_York cargo test clock::real_zone`.
