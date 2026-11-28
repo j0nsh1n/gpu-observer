@@ -135,12 +135,75 @@ pub fn scan_proc_for_conflicts(proc_root: &Path, self_pid: Option<u32>) -> Resul
     Ok(())
 }
 
+/// Looks up the primary group GID for `uid` using thread-safe `getpwuid_r(3)`.
+pub fn primary_gid_for_uid(uid: u32) -> Result<u32, String> {
+    let sysconf_size = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let mut buf_len = if sysconf_size > 0 {
+        usize::try_from(sysconf_size)
+            .unwrap_or(1024)
+            .clamp(1024, 16 * 1024)
+    } else {
+        1024
+    };
+    const MAX_BUF_LEN: usize = 1024 * 1024;
+
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let mut buf: Vec<u8> = vec![0u8; buf_len];
+
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                &mut pwd,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+
+        if rc == 0 {
+            if !result.is_null() {
+                return Ok(pwd.pw_gid);
+            }
+            return Err(format!("unknown Unix user for PKEXEC_UID {uid}"));
+        }
+        if rc == libc::ERANGE && buf_len < MAX_BUF_LEN {
+            buf_len = (buf_len * 2).min(MAX_BUF_LEN);
+            continue;
+        }
+        return Err(format!(
+            "getpwuid_r({uid}) failed: {}",
+            std::io::Error::from_raw_os_error(rc)
+        ));
+    }
+}
+
 /// Resolves the Unix group GID for the socket directory and socket file:
-/// explicit `--group <NAME>` wins, otherwise `SUDO_GID`.
+/// explicit `--group <NAME>` wins, otherwise `SUDO_GID`, otherwise the primary
+/// group of `PKEXEC_UID` (looked up via `getpwuid_r`).
 pub fn resolve_group_gid(
     group_name: Option<&str>,
     sudo_gid_env: Option<&str>,
+    pkexec_uid_env: Option<&str>,
 ) -> Result<u32, String> {
+    resolve_group_gid_with(
+        group_name,
+        sudo_gid_env,
+        pkexec_uid_env,
+        primary_gid_for_uid,
+    )
+}
+
+fn resolve_group_gid_with<F>(
+    group_name: Option<&str>,
+    sudo_gid_env: Option<&str>,
+    pkexec_uid_env: Option<&str>,
+    lookup_uid_gid: F,
+) -> Result<u32, String>
+where
+    F: FnOnce(u32) -> Result<u32, String>,
+{
     if let Some(name) = group_name {
         if name.is_empty() {
             return Err("--group cannot be empty".to_string());
@@ -160,16 +223,26 @@ pub fn resolve_group_gid(
         return Err(format!("unknown Unix group '{name}'"));
     }
 
-    let raw = sudo_gid_env
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            "refusing to start: --group was not specified and SUDO_GID is not set \
-             (start via sudo or pass --group <name>)"
-                .to_string()
-        })?;
-    raw.trim()
-        .parse::<u32>()
-        .map_err(|_| format!("invalid SUDO_GID '{raw}'"))
+    if let Some(raw) = sudo_gid_env.filter(|s| !s.trim().is_empty()) {
+        return raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid SUDO_GID '{raw}'"));
+    }
+
+    if let Some(raw) = pkexec_uid_env.filter(|s| !s.trim().is_empty()) {
+        let uid = raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid PKEXEC_UID '{raw}'"))?;
+        return lookup_uid_gid(uid);
+    }
+
+    Err(
+        "refusing to start: --group was not specified and neither SUDO_GID nor PKEXEC_UID is set \
+         (start via sudo/pkexec or pass --group <name>)"
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -250,14 +323,53 @@ mod tests {
     }
 
     #[test]
-    fn group_resolution_uses_explicit_group_or_sudo_gid() {
+    fn group_resolution_uses_explicit_group_sudo_gid_or_pkexec_uid() {
         // Group "root" always exists on Linux with gid 0.
-        assert_eq!(resolve_group_gid(Some("root"), None).unwrap(), 0);
-        assert_eq!(resolve_group_gid(None, Some("1000")).unwrap(), 1000);
-        assert_eq!(resolve_group_gid(Some("root"), Some("1000")).unwrap(), 0);
-        assert!(resolve_group_gid(None, None).is_err());
-        assert!(resolve_group_gid(None, Some("")).is_err());
-        assert!(resolve_group_gid(None, Some("not-a-gid")).is_err());
-        assert!(resolve_group_gid(Some("no-such-group-xyz-99999"), None).is_err());
+        assert_eq!(resolve_group_gid(Some("root"), None, None).unwrap(), 0);
+        assert_eq!(resolve_group_gid(None, Some("1000"), None).unwrap(), 1000);
+        assert_eq!(
+            resolve_group_gid(Some("root"), Some("1000"), Some("0")).unwrap(),
+            0
+        );
+        // SUDO_GID takes precedence over PKEXEC_UID when --group is absent.
+        assert_eq!(
+            resolve_group_gid(None, Some("1000"), Some("0")).unwrap(),
+            1000
+        );
+        // PKEXEC_UID falls back to getpwuid_r primary group when SUDO_GID is absent.
+        assert_eq!(resolve_group_gid(None, None, Some("0")).unwrap(), 0);
+        assert_eq!(resolve_group_gid(None, Some("  "), Some("0")).unwrap(), 0);
+
+        // Current process UID's primary group via real getpwuid_r matches getgid()
+        // (unless running under a custom sg/newgrp, check it resolves cleanly).
+        let uid = unsafe { libc::getuid() };
+        let gid = primary_gid_for_uid(uid).expect("current uid must resolve in passwd");
+        assert_eq!(
+            resolve_group_gid(None, None, Some(&uid.to_string())).unwrap(),
+            gid
+        );
+
+        // Injected lookup verifies arbitrary UID -> primary GID mapping and errors.
+        assert_eq!(
+            resolve_group_gid_with(None, None, Some("1042"), |u| {
+                assert_eq!(u, 1042);
+                Ok(2042)
+            })
+            .unwrap(),
+            2042
+        );
+        assert!(
+            resolve_group_gid_with(None, None, Some("1042"), |_| {
+                Err("unknown Unix user".to_string())
+            })
+            .is_err()
+        );
+
+        assert!(resolve_group_gid(None, None, None).is_err());
+        assert!(resolve_group_gid(None, Some(""), Some("")).is_err());
+        assert!(resolve_group_gid(None, Some("not-a-gid"), None).is_err());
+        assert!(resolve_group_gid(None, None, Some("not-a-uid")).is_err());
+        assert!(resolve_group_gid(None, None, Some("999999999")).is_err());
+        assert!(resolve_group_gid(Some("no-such-group-xyz-99999"), None, None).is_err());
     }
 }
