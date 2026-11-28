@@ -3,6 +3,7 @@
 //! Keeps command handlers decoupled from Tauri window handles so every gate,
 //! lease, recording, and metadata rule can be verified with fake backends.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -136,6 +137,8 @@ pub enum ObserverLiveReply {
         paused: bool,
         mode: ObserverMode,
         logging: LoggingStatus,
+        /// Same clock as `logging.started_at`, so a recording's elapsed time keeps counting.
+        server_time: Millis,
     },
     Live {
         paused: bool,
@@ -163,6 +166,8 @@ impl ObserverLiveReply {
 #[derive(Default)]
 struct ProgramsCache {
     last_scan_ms: Option<Millis>,
+    /// Last scan that succeeded; the "a program uses the card" signal is only trusted while this is recent.
+    last_ok_scan_ms: Option<Millis>,
     programs: Vec<GpuProcess>,
     error: Option<String>,
 }
@@ -174,8 +179,29 @@ pub struct AppState {
     proc_root: PathBuf,
     log_dir: Option<PathBuf>,
     clock: Arc<dyn ObserverClock>,
-    programs_cache: Mutex<ProgramsCache>,
+    programs_cache: Arc<Mutex<ProgramsCache>>,
     title_recording: AtomicBool,
+}
+
+/// After this long without a successful scan the fdinfo activity signal is dropped, so it can only
+/// delay a close, never hold the render node open on its own (sysfs busy and KFD still open the gate).
+pub const FDINFO_STALE_MS: u64 = 2 * PROGRAMS_REFRESH_MS;
+
+/// Clears the observer's fdinfo activity set when no scan has succeeded recently.
+fn clear_fdinfo_if_stale(
+    observer: &GpuObserver,
+    cache: &Mutex<ProgramsCache>,
+    now_ms: Millis,
+) -> bool {
+    let stale = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_ok_scan_ms
+        .is_none_or(|t| now_ms.saturating_sub(t) >= FDINFO_STALE_MS);
+    if stale {
+        observer.update_fdinfo_activity(HashSet::new());
+    }
+    stale
 }
 
 impl AppState {
@@ -184,13 +210,15 @@ impl AppState {
         let log_dir = default_log_dir()
             .ok_or_else(|| io::Error::other("could not resolve XDG_STATE_HOME or HOME"))?;
         let observer = Arc::new(GpuObserver::spawn(log_dir.clone())?);
-        Ok(Self::with_components(
+        let state = Self::with_components(
             observer,
             Arc::new(SysfsCardProbe::system()),
             PathBuf::from("/proc"),
             Some(log_dir),
             Arc::new(SystemObserverClock),
-        ))
+        );
+        state.spawn_fdinfo_expiry()?;
+        Ok(state)
     }
 
     /// Creates state with injected backends for deterministic testing.
@@ -207,7 +235,7 @@ impl AppState {
             proc_root,
             log_dir,
             clock,
-            programs_cache: Mutex::new(ProgramsCache::default()),
+            programs_cache: Arc::new(Mutex::new(ProgramsCache::default())),
             title_recording: AtomicBool::new(false),
         }
     }
@@ -223,14 +251,18 @@ impl AppState {
         minimized: bool,
     ) -> ObserverLiveReply {
         if !is_window_viewing(visible, minimized) {
+            // A paused window stops the scans, so its old activity signal must not keep the node open.
+            self.observer.update_fdinfo_activity(HashSet::new());
             return ObserverLiveReply::Paused {
                 paused: true,
                 mode: self.observer.mode(),
                 logging: self.observer.logging_status(),
+                server_time: self.clock.now_ms(),
             };
         }
-        let live = self.observer.get_live(None, after, true);
+        // Scan first: get_live wakes the worker, which must not act on an old activity signal.
         let (programs, programs_error) = self.cached_programs();
+        let live = self.observer.get_live(None, after, true);
         ObserverLiveReply::Live {
             paused: false,
             live: Box::new(live),
@@ -284,6 +316,29 @@ impl AppState {
         self.observer.shutdown();
     }
 
+    /// Starts a background check that drops a stale fdinfo activity signal when the page stops
+    /// polling (for example a hidden window during a recording), which no command call would catch.
+    fn spawn_fdinfo_expiry(&self) -> io::Result<()> {
+        let observer = Arc::clone(&self.observer);
+        let cache = Arc::clone(&self.programs_cache);
+        let clock = Arc::clone(&self.clock);
+        std::thread::Builder::new()
+            .name("fdinfo-expiry".to_string())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(PROGRAMS_REFRESH_MS / 2));
+                    clear_fdinfo_if_stale(&observer, &cache, clock.now_ms());
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Clears the fdinfo activity signal when no scan has succeeded within `FDINFO_STALE_MS`.
+    #[cfg(test)]
+    pub fn expire_stale_fdinfo(&self) -> bool {
+        clear_fdinfo_if_stale(&self.observer, &self.programs_cache, self.clock.now_ms())
+    }
+
     fn cached_programs(&self) -> (Vec<GpuProcess>, Option<String>) {
         let now_ms = self.clock.now_ms();
         let needs_scan = {
@@ -301,14 +356,18 @@ impl AppState {
                 .programs_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // A failed scan still waits the refresh interval (no 10 Hz rescans), but drops the activity signal.
             cache.last_scan_ms = Some(now_ms);
             match scan {
                 Ok(list) => {
                     cache.programs = list;
                     cache.error = None;
+                    cache.last_ok_scan_ms = Some(now_ms);
                 }
                 Err(err) => {
                     cache.error = Some(err);
+                    cache.last_ok_scan_ms = None;
+                    self.observer.update_fdinfo_activity(HashSet::new());
                 }
             }
             (cache.programs.clone(), cache.error.clone())
@@ -670,6 +729,19 @@ mod tests {
 
         state.shutdown();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_fdinfo_signal_is_dropped_after_scans_stop() {
+        let (state, _counters, clock, _root) = build_test_state("fdinfo-stale", 0);
+        // No successful scan yet: the signal counts as stale and is cleared.
+        assert!(state.expire_stale_fdinfo());
+        // A successful scan makes it fresh.
+        let _ = state.observer_live(None, true, false);
+        assert!(!state.expire_stale_fdinfo());
+        // Scans stop (hidden page): after FDINFO_STALE_MS it is dropped.
+        clock.advance(FDINFO_STALE_MS + 1);
+        assert!(state.expire_stale_fdinfo());
     }
 
     #[test]

@@ -280,6 +280,7 @@
             ...obsData,
             mode: typeof data.mode === "string" ? data.mode : obsData.mode,
             logging: data.logging || obsData.logging,
+            server_time: Number.isFinite(data.server_time) ? data.server_time : obsData.server_time,
           };
         } else {
           obsData = {
