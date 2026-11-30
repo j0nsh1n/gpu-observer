@@ -1,6 +1,6 @@
 //! Headless recording driver over `observer_core::GpuObserver`.
 //!
-//! Holds the presence lock, keeps a viewer lease alive by polling `get_live`,
+//! Keeps a viewer lease alive by polling `get_live`,
 //! formats every frame with `observer_core`'s exact CSV header and row format,
 //! and shuts down cleanly on duration expiry, SIGINT, or SIGTERM.
 
@@ -14,14 +14,12 @@ use observer_core::observer::{format_csv_header, format_csv_row};
 use observer_core::{DayClock, GpuObserver, Millis, ObserverClock, ObserverFrame};
 
 use crate::cli::{Config, RecordMode};
-use crate::presence;
 use crate::signals::interruptible_sleep;
 
 /// Process exit codes.
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
-pub const EXIT_LOCK_HELD: i32 = 3;
 
 /// Match `observer-core::CsvLogger` periodic flush cadence (10 rows = 1 s at 10 Hz).
 const CSV_FLUSH_EVERY_ROWS: u64 = 10;
@@ -62,7 +60,7 @@ impl StopReason {
     }
 }
 
-/// Failure before recording starts (or lock refusal).
+/// Failure before recording starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordError {
     pub exit_code: i32,
@@ -73,13 +71,6 @@ impl RecordError {
     pub fn runtime(message: impl Into<String>) -> Self {
         RecordError {
             exit_code: EXIT_ERROR,
-            message: message.into(),
-        }
-    }
-
-    pub fn lock_held(message: impl Into<String>) -> Self {
-        RecordError {
-            exit_code: EXIT_LOCK_HELD,
             message: message.into(),
         }
     }
@@ -98,7 +89,6 @@ pub struct RecordSummary {
 
 /// Injectable environment seams for `run_recording`.
 pub struct RunEnv<'a> {
-    pub lock_path: Option<&'a Path>,
     pub clock: &'a dyn ObserverClock,
     pub day_clock: &'a dyn DayClock,
     pub proc_root: Option<&'a Path>,
@@ -249,9 +239,12 @@ fn discover_card(
 
 /// Runs a complete headless recording session.
 ///
-/// The observer factory is only invoked after the presence lock is acquired
-/// and the output path is verified not to exist, so a refused start never
-/// wakes or touches a GPU.
+/// The observer factory is only invoked after the output path is verified not
+/// to exist, so a refused start never wakes or touches a GPU.
+///
+/// The recorder deliberately takes no presence lock: the desktop app holds
+/// that lock to pause the home-server dashboard, and a recording
+/// must neither pause the dashboard nor be refused while the app is open.
 pub fn run_recording<F>(
     config: &Config,
     env: &RunEnv<'_>,
@@ -262,27 +255,7 @@ pub fn run_recording<F>(
 where
     F: FnOnce() -> Result<GpuObserver, RecordError>,
 {
-    // 1. Presence lock first: refuse immediately with exit 3 if another observer/recorder holds it.
-    let _presence_lock = match env.lock_path {
-        Some(path) => match presence::acquire(path) {
-            Ok(Some(lock)) => Some(lock),
-            Ok(None) => {
-                return Err(RecordError::lock_held(format!(
-                    "another GPU observer or recorder holds {}",
-                    path.display()
-                )));
-            }
-            Err(e) => {
-                return Err(RecordError::runtime(format!(
-                    "could not acquire presence lock {}: {e}",
-                    path.display()
-                )));
-            }
-        },
-        None => None,
-    };
-
-    // 2. Refuse existing output before waking the GPU (atomic O_EXCL still guards the open below).
+    // 1. Refuse existing output before waking the GPU (atomic O_EXCL still guards the open below).
     if fs::symlink_metadata(&config.out).is_ok() {
         return Err(RecordError::runtime(format!(
             "output file already exists: {}",
@@ -290,7 +263,7 @@ where
         )));
     }
 
-    // 3. Start core observer, configure mode/slot, and verify the target card exists.
+    // 2. Start core observer, configure mode/slot, and verify the target card exists.
     let observer = observer_factory()?;
     observer.set_mode(config.mode.to_observer_mode(), config.slot.clone());
     let started_at = env.clock.now_ms();
@@ -637,56 +610,8 @@ mod tests {
     }
 
     #[test]
-    fn presence_lock_refusal_exits_3_without_creating_output_or_waking_gpu() {
-        let dir = scratch_dir("lock-refused");
-        let lock_path = dir.join(presence::LOCK_FILE_NAME);
-        let out_path = dir.join("out.csv");
-        let _held = presence::acquire(&lock_path).unwrap().unwrap();
-
-        let factory_called = AtomicBool::new(false);
-        let config = Config {
-            out: out_path.clone(),
-            duration: Some(Duration::from_millis(200)),
-            mode: RecordMode::Auto,
-            slot: None,
-            pid_file: Some(dir.join("rec.pid")),
-        };
-        let clock = SystemObserverClock;
-        let day_clock = fixed_offset(0);
-        let env = RunEnv {
-            lock_path: Some(&lock_path),
-            clock: &clock,
-            day_clock: &day_clock,
-            proc_root: None,
-            poll_interval: Duration::from_millis(20),
-            discovery_timeout: Duration::from_millis(500),
-        };
-        let mut out_buf = Vec::new();
-        let err = run_recording(
-            &config,
-            &env,
-            || {
-                factory_called.store(true, Ordering::SeqCst);
-                let (mmr, _) = FakeMmr::new();
-                spawn_fake_observer(FakeSysfs::gfx12(50), mmr, dir.join("unused"))
-            },
-            &mut out_buf,
-            &|| None,
-        )
-        .unwrap_err();
-
-        assert_eq!(err.exit_code, EXIT_LOCK_HELD);
-        assert!(!factory_called.load(Ordering::SeqCst));
-        assert!(!out_path.exists());
-        assert!(!dir.join("rec.pid").exists());
-        assert!(out_buf.is_empty());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn refuses_existing_output_file_without_overwriting() {
         let dir = scratch_dir("file-exists");
-        let lock_path = dir.join(presence::LOCK_FILE_NAME);
         let out_path = dir.join("existing.csv");
         fs::write(&out_path, "keep me\n").unwrap();
 
@@ -700,7 +625,6 @@ mod tests {
         let clock = SystemObserverClock;
         let day_clock = fixed_offset(0);
         let env = RunEnv {
-            lock_path: Some(&lock_path),
             clock: &clock,
             day_clock: &day_clock,
             proc_root: None,
@@ -729,7 +653,6 @@ mod tests {
     #[test]
     fn fails_cleanly_when_no_card_exists() {
         let dir = scratch_dir("no-card");
-        let lock_path = dir.join(presence::LOCK_FILE_NAME);
         let out_path = dir.join("out.csv");
 
         let config = Config {
@@ -742,7 +665,6 @@ mod tests {
         let clock = SystemObserverClock;
         let day_clock = fixed_offset(0);
         let env = RunEnv {
-            lock_path: Some(&lock_path),
             clock: &clock,
             day_clock: &day_clock,
             proc_root: None,
@@ -771,7 +693,6 @@ mod tests {
     #[test]
     fn duration_stop_writes_expected_csv_header_rows_and_status_lines() {
         let dir = scratch_dir("duration-csv");
-        let lock_path = dir.join(presence::LOCK_FILE_NAME);
         let out_path = dir.join("run.csv");
         let pid_path = dir.join("rec.pid");
         let (mmr, counters) = FakeMmr::new();
@@ -787,7 +708,6 @@ mod tests {
         let clock = SystemObserverClock;
         let day_clock = fixed_offset(0);
         let env = RunEnv {
-            lock_path: Some(&lock_path),
             clock: &clock,
             day_clock: &day_clock,
             proc_root: None,
@@ -839,8 +759,6 @@ mod tests {
         );
         assert!(counters.opens.load(Ordering::SeqCst) >= 1);
         assert!(!pid_path.exists(), "pid file must be removed on clean exit");
-        // Presence lock must be released so another holder can immediately acquire it.
-        assert!(presence::acquire(&lock_path).unwrap().is_some());
 
         let stdout_text = String::from_utf8(out_buf).unwrap();
         let out_lines: Vec<&str> = stdout_text.lines().collect();
@@ -884,7 +802,6 @@ mod tests {
     #[test]
     fn stops_cleanly_with_signal_reason() {
         let dir = scratch_dir("signal-stop");
-        let lock_path = dir.join(presence::LOCK_FILE_NAME);
         let out_path = dir.join("sig.csv");
         let (mmr, counters) = FakeMmr::new();
         let mut mmr_opt = Some(mmr);
@@ -900,7 +817,6 @@ mod tests {
         let clock = SystemObserverClock;
         let day_clock = fixed_offset(0);
         let env = RunEnv {
-            lock_path: Some(&lock_path),
             clock: &clock,
             day_clock: &day_clock,
             proc_root: None,
@@ -949,7 +865,6 @@ mod tests {
     #[test]
     fn log_refused_when_output_path_cannot_be_created() {
         let dir = scratch_dir("log-refused");
-        let lock_path = dir.join(presence::LOCK_FILE_NAME);
         let blocker = dir.join("not-a-dir");
         fs::write(&blocker, "file").unwrap();
         let out_path = blocker.join("run.csv");
@@ -964,7 +879,6 @@ mod tests {
         let clock = SystemObserverClock;
         let day_clock = fixed_offset(0);
         let env = RunEnv {
-            lock_path: Some(&lock_path),
             clock: &clock,
             day_clock: &day_clock,
             proc_root: None,

@@ -1,7 +1,6 @@
 //! Headless CLI recorder (`gpu-observer-record`) over `observer-core`.
 
 mod cli;
-mod presence;
 mod recorder;
 mod signals;
 
@@ -48,17 +47,9 @@ fn run_config(config: &Config) -> i32 {
         return EXIT_ERROR;
     }
 
-    let lock_path = presence::default_lock_path();
-    if lock_path.is_none() {
-        eprintln!(
-            "gpu-observer-record: warning: XDG_RUNTIME_DIR is not set; skipping presence lock"
-        );
-    }
-
     let clock = SystemObserverClock;
     let day_clock = LibcClock;
     let env = RunEnv {
-        lock_path: lock_path.as_deref(),
         clock: &clock,
         day_clock: &day_clock,
         proc_root: Some(Path::new("/proc")),
@@ -131,13 +122,35 @@ fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recorder_never_takes_the_app_presence_lock() {
+        // The app's lock pauses the dashboard and used to refuse recordings while the app was open (owner, 2026-11-29).
+        let forbidden_lock = concat!("gpu-observer", ".lock");
+        let forbidden_flock = concat!("libc::", "flock");
+        let files = [
+            ("main.rs", include_str!("main.rs")),
+            ("cli.rs", include_str!("cli.rs")),
+            ("recorder.rs", include_str!("recorder.rs")),
+            ("signals.rs", include_str!("signals.rs")),
+        ];
+        for (name, src) in files {
+            assert!(
+                !src.contains(forbidden_lock),
+                "{name} must not reference the app's presence lock"
+            );
+            assert!(
+                !src.contains(forbidden_flock),
+                "{name} must not take a flock"
+            );
+        }
+    }
+
+    #[test]
     fn recorder_source_never_opens_device_nodes_directly() {
         let forbidden_dev = concat!("/", "dev/");
         let forbidden_open = concat!("libc::", "open");
         let files = [
             ("main.rs", include_str!("main.rs")),
             ("cli.rs", include_str!("cli.rs")),
-            ("presence.rs", include_str!("presence.rs")),
             ("recorder.rs", include_str!("recorder.rs")),
             ("signals.rs", include_str!("signals.rs")),
         ];
