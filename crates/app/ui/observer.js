@@ -571,7 +571,9 @@
       const active = !!(logging && logging.active);
       btn.classList.toggle("is-recording", active);
       btn.setAttribute("aria-pressed", String(active));
-      btnLabel.textContent = active ? "Stop CSV" : "Record CSV";
+      // Same click-loss guard as the Enable button: only replace the label when it changes.
+      const logLabel = active ? "Stop CSV" : "Record CSV";
+      if (btnLabel.textContent !== logLabel) btnLabel.textContent = logLabel;
       btn.disabled = obsBusy;
       btn.setAttribute("title", active ? "Stop recording CSV" : "Record 100 ms readings to CSV");
 
@@ -638,7 +640,8 @@
         const many = items.length > PROG_TOP;
         toggleEl.hidden = !many;
         toggleEl.setAttribute("aria-expanded", String(many && programsOpen));
-        toggleEl.textContent = programsOpen ? `Show top ${PROG_TOP} only` : `Show all ${items.length}`;
+        const toggleLabel = programsOpen ? `Show top ${PROG_TOP} only` : `Show all ${items.length}`;
+        if (toggleEl.textContent !== toggleLabel) toggleEl.textContent = toggleLabel;
       }
     }
 

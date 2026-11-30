@@ -491,11 +491,17 @@ function makeIdleFrame(seq, t) {
   // WebKitGTK drops a click when the node pressed is replaced before release, so a 100 ms
   // redraw must keep the button's label node (owner saw the button need several clicks).
   const labelBefore = byId("obs-counters-enable-btn").childNodes[0];
+  const logLabelBefore = byId("obs-log-btn-label").childNodes[0];
   await app.pollOnce();
   await app.pollOnce();
   check("Enable button label node survives live redraws",
     byId("obs-counters-enable-btn").childNodes[0] === labelBefore &&
     byId("obs-counters-enable-btn").textContent === "Enable Infinity Cache & PCIe"
+  );
+  check("Record CSV label node survives live redraws",
+    !!logLabelBefore &&
+    byId("obs-log-btn-label").childNodes[0] === logLabelBefore &&
+    byId("obs-log-btn-label").textContent === "Record CSV"
   );
 
   // 1a. Enable flow: starting -> second click ignored -> running -> cancelled -> denied
