@@ -36,8 +36,8 @@ For unattended benchmarks and scripts, `gpu-observer-record` runs the same core 
 
 - Prints `RECORDING file=... slot=... mode=...` on start and `STOPPED rows=... bytes=... reason=...` on stop, then
   exits `0` on `--duration` expiry, `SIGINT`, or `SIGTERM`.
-- Holds the same `$XDG_RUNTIME_DIR/gpu-observer.lock` presence lock as the desktop app so the home-server dashboard
-  pauses; exits `3` if the app or another recorder already holds it.
+- Takes no presence lock: it records while the desktop app is open, and the home-server dashboard keeps updating.
+  Each one reads the card on its own, so two readers double the small sampling load described below.
 - Refuses to overwrite an existing `--out` file (non-zero exit).
 - Measurement note: register sampling reads MMR registers every 2 ms and keeps the card out of GFXOFF while the GPU is
   busy (or continuously with `--mode force-on`). That adds a small measurement load that test reports should mention.
