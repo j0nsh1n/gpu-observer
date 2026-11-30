@@ -168,7 +168,8 @@
     }
 
     bar.hidden = false;
-    btn.textContent = COUNTERS_ENABLE_LABEL;
+    // Rewriting the label every 100 ms frame replaces the node under the pointer, and WebKitGTK then drops the click.
+    if (btn.textContent !== COUNTERS_ENABLE_LABEL) btn.textContent = COUNTERS_ENABLE_LABEL;
 
     if (st === "starting") {
       btn.hidden = true;

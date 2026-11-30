@@ -488,6 +488,16 @@ function makeIdleFrame(seq, t) {
   );
   check("dark theme note mentions brightness", app.diagram.getNoteLast().includes("Brightness is busy share, not heat."));
 
+  // WebKitGTK drops a click when the node pressed is replaced before release, so a 100 ms
+  // redraw must keep the button's label node (owner saw the button need several clicks).
+  const labelBefore = byId("obs-counters-enable-btn").childNodes[0];
+  await app.pollOnce();
+  await app.pollOnce();
+  check("Enable button label node survives live redraws",
+    byId("obs-counters-enable-btn").childNodes[0] === labelBefore &&
+    byId("obs-counters-enable-btn").textContent === "Enable Infinity Cache & PCIe"
+  );
+
   // 1a. Enable flow: starting -> second click ignored -> running -> cancelled -> denied
   const enableCallsBefore = calls.filter((c) => c.cmd === "counters_enable").length;
   await app.enableCounters();
