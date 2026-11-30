@@ -14,7 +14,7 @@ several crates use `std::os::unix`. Items marked GUESS were not tried.
 | Local time | `crates/observer-core/src/clock.rs` | `libc::localtime_r` for CSV timestamps | Windows time zone APIs or a time crate. |
 | Infinity Cache and PCIe counters | `crates/counters` (`gpu-counters`) | Root-only: programs GFX12 performance counters through debugfs `amdgpu_regs2`, holds GFXOFF via `amdgpu_gfxoff`, serves readings over a Unix socket | No Windows equivalent without a kernel driver; leave the crate out of the Windows build (GUESS: AMD's GPU Performance API may expose similar counters). |
 | Counter reader and Enable button | `crates/app/src/counters.rs`, `crates/app/src/counters_enable.rs` | Reads the counter service's Unix socket; starts the service through `/usr/bin/pkexec` | Drop both on Windows, or put them behind `cfg(target_os = "linux")`; the page already shows "not measured" when no counters arrive. |
-| Headless recorder | `crates/recorder` (`gpu-observer-record`) | CSV recorder for test scripts; same Linux readers plus `flock` | Follows whatever the app's port does; leave it out at first. |
+| Headless recorder | `crates/recorder` (`gpu-observer-record`) | CSV recorder for test scripts; same Linux readers, no lock | Follows whatever the app's port does; leave it out at first. |
 
 The sampling gate (`GfxOffGate` in `observer.rs`) exists to let a Linux card enter GFXOFF; keep or simplify it as the
 Windows data source allows. The chip diagram is drawn from data in `ui/diagram.js`, so a port can feed it whatever
