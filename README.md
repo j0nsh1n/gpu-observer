@@ -2,15 +2,16 @@
 
 A desktop window that shows what an AMD Radeon GPU is doing, live: a chip diagram of the card lit by how busy each
 part is, per-unit busy bars, clocks, temperatures, power, VRAM, the programs using the card, and a button that records
-every reading to a CSV file. Built and tested on an RX 9070 XT (RDNA 4, gfx1201) under Linux.
+every reading to a CSV file. Only tested on the RX 9070 XT (RDNA 4, gfx1201) under Linux.
 
 It only reads. It opens the card's render node read-only, only while the GPU is busy (or you switch it to "Always on")
 and the window is open, so an idle card can still power down. No root, no network.
 
 ## Platform
 
-Linux with the `amdgpu` kernel driver. The busy bars need a GFX12 (RDNA 4) card; other cards get clocks, temperatures
-and power only. It does not run on Windows as is: see [PORTING.md](PORTING.md).
+Linux with the `amdgpu` kernel driver. It has only been tested on the RX 9070 XT. The busy bars need a GFX12 (RDNA 4)
+card; on other cards it should still show clocks, temperatures and power, but that is untested. It does not run on
+Windows as is: see [PORTING.md](PORTING.md).
 
 ## Build (Linux)
 
